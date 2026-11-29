@@ -91,14 +91,86 @@ export function buildYouTubeMetadata(
     lines.push('');
   }
 
-  if (publish.youtubeHashtags?.trim()) {
-    lines.push(publish.youtubeHashtags.trim());
+  const ytTags = normalizeHashtags(publish.youtubeHashtags, '');
+  const YT_DESC_MAX_CHARS = 4900;
+  const bodyText = lines.join('\n').trimEnd();
+  let description: string;
+  if (ytTags) {
+    const suffix = `\n\n${ytTags}`;
+    const maxBodyLen = Math.max(0, YT_DESC_MAX_CHARS - suffix.length);
+    const trimmedDescBody =
+      bodyText.length > maxBodyLen ? `${bodyText.slice(0, Math.max(0, maxBodyLen - 1))}…` : bodyText;
+    description = trimmedDescBody
+      ? `${trimmedDescBody}${suffix}`
+      : ytTags.slice(0, YT_DESC_MAX_CHARS);
+  } else {
+    description = bodyText.slice(0, YT_DESC_MAX_CHARS);
   }
 
   return {
     title,
-    description: lines.join('\n').slice(0, 4900),
+    description,
   };
+}
+
+function normalizeHashtags(raw: string | undefined, fallback = ''): string {
+  const source = raw === undefined ? fallback : raw;
+  const tokens = source
+    .trim()
+    .split(/[\s\u3000]+/)
+    .map((token) => token.replace(/^[#＃]+/, '').trim())
+    .filter(Boolean)
+    .map((token) => `#${token}`);
+  return Array.from(new Set(tokens)).join(' ');
+}
+
+function xCharWeight(char: string): number {
+  const cp = char.codePointAt(0) ?? 0;
+  if (
+    (cp >= 0x0000 && cp <= 0x10ff) ||
+    (cp >= 0x2000 && cp <= 0x200d) ||
+    (cp >= 0x2010 && cp <= 0x201f) ||
+    (cp >= 0x2032 && cp <= 0x2037)
+  ) {
+    return 1;
+  }
+  return 2;
+}
+
+export function xWeightedLength(text: string): number {
+  const URL_RE = /https?:\/\/\S+/g;
+  let weight = 0;
+  let lastIdx = 0;
+  for (const match of text.matchAll(URL_RE)) {
+    const idx = match.index ?? 0;
+    for (const ch of Array.from(text.slice(lastIdx, idx))) {
+      weight += xCharWeight(ch);
+    }
+    weight += 23;
+    lastIdx = idx + match[0].length;
+  }
+  for (const ch of Array.from(text.slice(lastIdx))) {
+    weight += xCharWeight(ch);
+  }
+  return weight;
+}
+
+function truncateByXWeight(text: string, maxWeight: number): string {
+  if (maxWeight <= 0) return '';
+  if (xWeightedLength(text) <= maxWeight) return text;
+  const ellipsis = '…';
+  const ellipsisWeight = xCharWeight(ellipsis);
+  if (maxWeight <= ellipsisWeight) return '';
+  const targetWeight = maxWeight - ellipsisWeight;
+  let out = '';
+  let weight = 0;
+  for (const ch of Array.from(text)) {
+    const w = xCharWeight(ch);
+    if (weight + w > targetWeight) break;
+    out += ch;
+    weight += w;
+  }
+  return `${out.trimEnd()}${ellipsis}`;
 }
 
 export function buildXPostPayload(
@@ -114,7 +186,7 @@ export function buildXPostPayload(
     .map((c) => `・${c.title.slice(0, 32)}`)
     .join('\n');
 
-  const tags = publish.xHashtags?.trim() || '#agentCast';
+  const tags = normalizeHashtags(publish.xHashtags, '#agentCast');
   const mode = publish.xPostMediaMode;
   const includeYtUrl =
     mode === 'video_only' || mode === 'text_only'
@@ -124,24 +196,26 @@ export function buildXPostPayload(
     ? (options?.youtubeUrl || episode.publishedYouTubeUrl || '').trim()
     : '';
 
-  // X counts any URL as 23 weighted chars (~12 Japanese full-width chars via t.co).
-  // Reserve space for the YouTube URL & tags so the URL is never truncated.
+  // X counts any URL as 23 weighted chars and full-width/CJK chars as 2 weighted chars (max 280).
+  // Always reserve space for hashtags and the YouTube URL so neither is ever truncated.
   const urlLine = youtubeUrl ? `📺 ${youtubeUrl}` : '';
-  const bodyMaxChars = youtubeUrl ? 112 : 138;
+  const footer = [tags, urlLine].filter(Boolean).join('\n\n');
 
   const rawBody = [
     `🎙 ${episode.title}`,
     episode.subtitle ? episode.subtitle.slice(0, 64) : '',
     highlights,
-    tags,
   ]
     .filter(Boolean)
     .join('\n\n');
 
-  const trimmedBody =
-    rawBody.length > bodyMaxChars ? `${rawBody.slice(0, bodyMaxChars - 1)}…` : rawBody;
+  const X_MAX_WEIGHTED_CHARS = 276;
+  const footerWeight = footer ? xWeightedLength(footer) : 0;
+  const separatorWeight = footer ? 2 : 0; // '\n\n'
+  const bodyBudget = Math.max(0, X_MAX_WEIGHTED_CHARS - footerWeight - separatorWeight);
+  const trimmedBody = truncateByXWeight(rawBody, bodyBudget);
 
-  const postText = urlLine ? `${trimmedBody}\n\n${urlLine}` : trimmedBody;
+  const postText = [trimmedBody, footer].filter(Boolean).join('\n\n');
 
   const replyLines: string[] = ['【今回の参照リンク＆チャプター】'];
   if (youtubeUrl) {
