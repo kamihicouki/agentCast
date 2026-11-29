@@ -2,8 +2,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   buildXPostPayload,
+  buildYouTubeMetadata,
   readBlobChunkAsBase64,
   shouldAttachVideoToXPost,
+  xWeightedLength,
 } from '../src/shared/publish-utils';
 import {
   injectXPublishHelper,
@@ -74,7 +76,74 @@ describe('auto-publish payload & helpers', () => {
 
     expect(payload.postText).toContain(`📺 ${ytUrl}`);
     expect(payload.postText.endsWith(ytUrl)).toBe(true);
+    expect(payload.postText).toContain('#agentCast #AIラジオ');
+    expect(xWeightedLength(payload.postText)).toBeLessThanOrEqual(280);
     expect(payload.threadReplyText).toContain(ytUrl);
+  });
+
+  it('always preserves configured X hashtags even when title and subtitle are long', () => {
+    const ep = makeEpisode({
+      title: 'GMOペパボ平文パスワード流出&AI同士の25分激論・SaaS終末論の真偽とディーター・ラムス展',
+      subtitle: 'ロリポップ等の平文パスワード11万件流出続報、NeonとAstraの25分口論、SaaS支出データ、政治資金とデザイン論を深掘り',
+    });
+    const ytUrl = 'https://youtu.be/dQw4w9WgXcQ';
+    const payload = buildXPostPayload(
+      ep,
+      { ...DEFAULT_PUBLISH_SETTINGS, xHashtags: '#agentCast #AIラジオ', xIncludeYouTubeUrl: true },
+      { youtubeUrl: ytUrl }
+    );
+
+    expect(payload.postText).toContain('#agentCast #AIラジオ');
+    expect(payload.postText).toContain(`📺 ${ytUrl}`);
+    expect(payload.postText.endsWith(ytUrl)).toBe(true);
+    expect(xWeightedLength(payload.postText)).toBeLessThanOrEqual(280);
+  });
+
+  it('normalizes bare/full-width hashtags and respects explicitly empty xHashtags', () => {
+    const ep = makeEpisode();
+    const withBare = buildXPostPayload(ep, {
+      ...DEFAULT_PUBLISH_SETTINGS,
+      xHashtags: 'agentCast　＃AIラジオ',
+      xIncludeYouTubeUrl: false,
+    });
+    expect(withBare.postText).toContain('#agentCast #AIラジオ');
+
+    const withEmpty = buildXPostPayload(ep, {
+      ...DEFAULT_PUBLISH_SETTINGS,
+      xHashtags: '',
+      xIncludeYouTubeUrl: false,
+    });
+    expect(withEmpty.postText).not.toContain('#agentCast');
+  });
+
+  it('always preserves configured YouTube hashtags even when description exceeds 4900 chars', () => {
+    const longSources = Array.from({ length: 20 }, (_, i) => ({
+      id: `s-${i}`,
+      source: 'zenn' as const,
+      title: `非常に長い参照記事タイトル_${i}_${'あ'.repeat(180)}`,
+      url: `https://example.com/articles/${i}/${'x'.repeat(120)}`,
+    }));
+    const ep = makeEpisode({
+      chapters: [
+        {
+          id: 'ch-long',
+          index: 0,
+          title: 'ロングチャプター',
+          summary: '長いサマリー',
+          sourceItems: longSources,
+          turns: [],
+          durationSec: 300,
+          hasAudioBlob: true,
+        },
+      ],
+    });
+    const meta = buildYouTubeMetadata(ep, {
+      ...DEFAULT_PUBLISH_SETTINGS,
+      youtubeHashtags: '#agentCast #AIポッドキャスト #テックニュース',
+    });
+
+    expect(meta.description.length).toBeLessThanOrEqual(4900);
+    expect(meta.description.endsWith('#agentCast #AIポッドキャスト #テックニュース')).toBe(true);
   });
 
   it('omits YouTube URL from X post text when xIncludeYouTubeUrl is false', () => {
