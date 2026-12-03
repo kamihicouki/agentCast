@@ -56,11 +56,128 @@ export function injectYouTubePublishHelper(): void {
 
   function isElementVisible(el: Element | null | undefined): el is HTMLElement {
     if (!el || !(el instanceof HTMLElement)) return false;
-    const style = window.getComputedStyle(el);
-    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
-      return false;
+    let current: Element | null = el;
+    while (current) {
+      if (current instanceof HTMLElement) {
+        if (current.hasAttribute('hidden')) return false;
+        const style = window.getComputedStyle(current);
+        if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
+          return false;
+        }
+      }
+      if (current.parentElement) {
+        current = current.parentElement;
+      } else {
+        const root = current.getRootNode();
+        current = root instanceof ShadowRoot ? root.host : null;
+      }
     }
     return true;
+  }
+
+  function isInsideAssistant(el: Element): boolean {
+    return Boolean(el.closest('#agentcast-yt-publish-assistant'));
+  }
+
+  function normalizeButtonText(el: Element): string {
+    return (el.textContent || '').replace(/\s+/g, ' ').trim();
+  }
+
+  function findPrechecksPublishAnywayButton(): HTMLElement | null {
+    const cancelTextRe = /^(ok|閉じる|キャンセル|close|cancel|戻る|back)$/i;
+    const confirmTextRe =
+      /^(公開する|このまま公開|今すぐ公開|公開を続行|保存する|publish anyway|publish now|publish|save anyway)$/i;
+
+    // 1. Explicit YouTube Studio prechecks / confirmation warning dialogs
+    const prechecksDialogs = queryAllDeep(
+      document,
+      'ytcp-prechecks-warning-dialog, ytcp-confirmation-dialog'
+    ).filter((d) => !isInsideAssistant(d) && isElementVisible(d));
+
+    for (const dialog of prechecksDialogs) {
+      const btns = queryAllDeep(
+        dialog,
+        '#secondary-action-button, #publish-anyway-button, #confirm-button, ytcp-button, button, [role="button"]'
+      ) as HTMLElement[];
+      for (const btn of btns) {
+        if (!isElementVisible(btn) || isButtonDisabled(btn)) continue;
+        const text = normalizeButtonText(btn);
+        if (cancelTextRe.test(text)) continue;
+        if (
+          btn.id === 'secondary-action-button' ||
+          btn.id === 'publish-anyway-button' ||
+          confirmTextRe.test(text)
+        ) {
+          return btn;
+        }
+      }
+    }
+
+    // 2. Fallback: any visible paper/ARIA warning modal (e.g. "コンテンツはまだ確認中です" / "We're still checking your content")
+    const genericDialogs = queryAllDeep(
+      document,
+      'tp-yt-paper-dialog, [role="dialog"], [role="alertdialog"]'
+    ).filter((d) => !isInsideAssistant(d) && isElementVisible(d));
+
+    for (const dialog of genericDialogs) {
+      if (
+        dialog.closest('ytcp-video-share-dialog') ||
+        dialog.querySelector('ytcp-video-share-dialog')
+      ) {
+        continue;
+      }
+      const dialogText = normalizeButtonText(dialog);
+      const looksLikePrecheckWarning =
+        /コンテンツはまだ確認中|まだ確認中|確認が完了するまで|現時点で公開すると|still checking|checks are still running|publish anyway/i.test(
+          dialogText
+        );
+      if (!looksLikePrecheckWarning) continue;
+
+      const btns = queryAllDeep(
+        dialog,
+        '#secondary-action-button, #publish-anyway-button, ytcp-button, button, [role="button"]'
+      ) as HTMLElement[];
+      for (const btn of btns) {
+        if (!isElementVisible(btn) || isButtonDisabled(btn)) continue;
+        const text = normalizeButtonText(btn);
+        if (cancelTextRe.test(text)) continue;
+        if (
+          btn.id === 'secondary-action-button' ||
+          btn.id === 'publish-anyway-button' ||
+          confirmTextRe.test(text)
+        ) {
+          return btn;
+        }
+      }
+    }
+
+    return null;
+  }
+
+  function isShareOrPublishedDialogVisible(): boolean {
+    const shareDialogs = queryAllDeep(document, 'ytcp-video-share-dialog').filter(
+      (el) => !isInsideAssistant(el) && isElementVisible(el)
+    );
+    if (shareDialogs.length > 0) return true;
+
+    const titles = queryAllDeep(document, '#dialog-title, h1').filter(
+      (el) => !isInsideAssistant(el) && isElementVisible(el)
+    );
+    return titles.some((el) => {
+      const t = normalizeButtonText(el);
+      if (/確認中|checking|still checking/i.test(t)) return false;
+      return /動画が公開されました|動画を公開しました|動画が保存されました|video published|video saved|video scheduled/i.test(
+        t
+      );
+    });
+  }
+
+  function findVisibleDoneButton(): HTMLElement | null {
+    const candidates = queryAllDeep(
+      document,
+      '#done-button, ytcp-button#done-button'
+    ) as HTMLElement[];
+    return candidates.find((b) => !isInsideAssistant(b) && isElementVisible(b)) || null;
   }
 
   function isButtonDisabled(el: Element): boolean {
@@ -626,24 +743,63 @@ export function injectYouTubePublishHelper(): void {
         clickDeepButton(doneBtn);
         setProgress('YouTube 公開確定を処理中...');
 
-        // Wait briefly for confirmation dialog & final video URL
-        const confirmDeadline = Date.now() + 20_000;
+        // Wait for actual publish completion, automatically confirming any
+        // "still checking" / prechecks warning dialog ("コンテンツはまだ確認中です" -> "公開する").
+        let publishConfirmed = false;
+        let lastConfirmClickAt = 0;
+        let lastDoneRetryAt = Date.now();
+        let doneRetryCount = 0;
+        const confirmDeadline = Date.now() + 45_000;
+
         while (Date.now() < confirmDeadline) {
           if (autoCancelled) return;
           const urlNow = extractYouTubeVideoUrl();
           if (urlNow) detectedVideoUrl = urlNow;
-          const shareDialog = queryAllDeep(
-            document,
-            'ytcp-video-share-dialog, #dialog-title'
-          ).find((el) => isElementVisible(el));
-          const doneStillThere = queryAllDeep(
-            document,
-            '#done-button, ytcp-button#done-button'
-          ).some((el) => isElementVisible(el));
-          if (shareDialog || !doneStillThere) {
+
+          const confirmBtn = findPrechecksPublishAnywayButton();
+          if (confirmBtn) {
+            if (Date.now() - lastConfirmClickAt >= 1200) {
+              setProgress(
+                '確認ダイアログ（「コンテンツはまだ確認中です」等）の「公開する」を自動クリック中...'
+              );
+              clickDeepButton(confirmBtn);
+              lastConfirmClickAt = Date.now();
+              lastDoneRetryAt = Date.now();
+            }
+            await sleep(500);
+            continue;
+          }
+
+          if (isShareOrPublishedDialogVisible()) {
+            publishConfirmed = true;
             break;
           }
+
+          const visibleDoneBtn = findVisibleDoneButton();
+          if (!visibleDoneBtn) {
+            publishConfirmed = true;
+            break;
+          }
+
+          if (
+            !isButtonDisabled(visibleDoneBtn) &&
+            doneRetryCount < 2 &&
+            Date.now() - lastDoneRetryAt >= 4000
+          ) {
+            doneRetryCount++;
+            setProgress(`YouTube 公開ボタンを再クリック中... (${doneRetryCount}/2)`);
+            clickDeepButton(visibleDoneBtn);
+            lastDoneRetryAt = Date.now();
+          }
+
           await sleep(500);
+        }
+
+        if (autoCancelled) return;
+        if (!publishConfirmed) {
+          throw new Error(
+            'YouTube の公開確定が完了しませんでした（確認ダイアログが表示されている場合は「公開する」を押してください）。'
+          );
         }
 
         cancelAutoBtn.style.display = 'none';
