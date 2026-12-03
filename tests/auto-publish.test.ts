@@ -342,6 +342,285 @@ describe('auto-publish payload & helpers', () => {
     expect(completed?.publishedUrl).toBe('https://youtu.be/dQw4w9WgXcQ');
   });
 
+  it('auto-confirms YouTube Studio prechecks warning modal ("コンテンツはまだ確認中です" -> "公開する") without clicking OK', async () => {
+    const payload = new Uint8Array([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70]);
+    const blob = new Blob([payload], { type: 'video/mp4' });
+
+    const fileInput = document.createElement('input');
+    fileInput.type = 'file';
+    fileInput.name = 'Filedata';
+    let attachedFiles: File[] = [];
+    Object.defineProperty(fileInput, 'files', {
+      configurable: true,
+      set(val: FileList) {
+        attachedFiles = Array.from(val);
+      },
+      get() {
+        return attachedFiles as unknown as FileList;
+      },
+    });
+    document.body.appendChild(fileInput);
+
+    const publishAnywayClicked = vi.fn();
+    const okCancelClicked = vi.fn();
+
+    fileInput.addEventListener('change', () => {
+      const titleBox = document.createElement('div');
+      titleBox.id = 'textbox';
+      titleBox.setAttribute('contenteditable', 'true');
+      const descBox = document.createElement('div');
+      descBox.id = 'textbox';
+      descBox.setAttribute('contenteditable', 'true');
+
+      // Upload wizard dialog itself also has a #dialog-title (must NOT cause premature completion)
+      const wizardTitle = document.createElement('div');
+      wizardTitle.id = 'dialog-title';
+      wizardTitle.textContent = 'Gemini 4 Live爆速進化';
+
+      const notForKids = document.createElement('tp-yt-paper-radio-button');
+      notForKids.setAttribute('name', 'VIDEO_MADE_FOR_KIDS_NOT_MFK');
+
+      const videoLink = document.createElement('a');
+      videoLink.href = 'https://youtu.be/AoU5qJ8cW11';
+      videoLink.textContent = 'https://youtu.be/AoU5qJ8cW11';
+
+      const nextBtn = document.createElement('button');
+      nextBtn.id = 'next-button';
+      nextBtn.addEventListener('click', () => {
+        const pubRadio = document.createElement('tp-yt-paper-radio-button');
+        pubRadio.setAttribute('name', 'PUBLIC');
+
+        const doneBtn = document.createElement('button');
+        doneBtn.id = 'done-button';
+        doneBtn.textContent = '公開';
+        doneBtn.addEventListener('click', () => {
+          // Instead of publishing immediately, YouTube Studio opens prechecks warning modal
+          const warningDialog = document.createElement('ytcp-prechecks-warning-dialog');
+          const modalTitle = document.createElement('h1');
+          modalTitle.id = 'dialog-title';
+          modalTitle.textContent = 'コンテンツはまだ確認中です';
+
+          const publishAnywayBtn = document.createElement('ytcp-button');
+          publishAnywayBtn.id = 'secondary-action-button';
+          const innerPublishBtn = document.createElement('button');
+          innerPublishBtn.textContent = '公開する';
+          publishAnywayBtn.appendChild(innerPublishBtn);
+
+          const okBtn = document.createElement('ytcp-button');
+          okBtn.id = 'primary-action-button';
+          const innerOkBtn = document.createElement('button');
+          innerOkBtn.textContent = 'OK';
+          okBtn.appendChild(innerOkBtn);
+
+          innerOkBtn.addEventListener('click', okCancelClicked);
+          innerPublishBtn.addEventListener('click', () => {
+            publishAnywayClicked();
+            warningDialog.remove();
+            doneBtn.remove();
+            const shareDialog = document.createElement('ytcp-video-share-dialog');
+            shareDialog.textContent = '動画が公開されました';
+            document.body.appendChild(shareDialog);
+          });
+
+          warningDialog.appendChild(modalTitle);
+          warningDialog.appendChild(publishAnywayBtn);
+          warningDialog.appendChild(okBtn);
+          document.body.appendChild(warningDialog);
+        });
+
+        document.body.appendChild(pubRadio);
+        document.body.appendChild(doneBtn);
+      });
+
+      document.body.appendChild(wizardTitle);
+      document.body.appendChild(titleBox);
+      document.body.appendChild(descBox);
+      document.body.appendChild(notForKids);
+      document.body.appendChild(videoLink);
+      document.body.appendChild(nextBtn);
+    });
+
+    const reports: Array<{ status: string; publishedUrl?: string }> = [];
+    const sendMessage = vi.fn((msg: Record<string, unknown>, cb?: (res: unknown) => void) => {
+      if (msg.type === 'GET_PENDING_PUBLISH_JOB') {
+        cb?.({
+          ok: true,
+          job: {
+            id: 'pub-yt-precheck',
+            mediaJobId: 'pub-media-precheck',
+            platform: 'youtube',
+            title: 'Precheck Modal Episode',
+            description: '00:00 Opening',
+            visibility: 'public',
+            autoSubmit: true,
+            fileName: 'precheck.mp4',
+            mimeType: 'video/mp4',
+            hasVideo: true,
+            videoSizeBytes: payload.byteLength,
+          },
+        });
+        return;
+      }
+      if (msg.type === 'GET_PENDING_PUBLISH_VIDEO_CHUNK') {
+        void readBlobChunkAsBase64(blob, (msg.offset as number) ?? 0, 1024).then((chunk) => {
+          cb?.({ ok: true, ...chunk });
+        });
+        return;
+      }
+      if (msg.type === 'REPORT_PUBLISH_RESULT') {
+        reports.push({
+          status: msg.status as string,
+          publishedUrl: msg.publishedUrl as string | undefined,
+        });
+        cb?.({ ok: true });
+      }
+    });
+
+    vi.stubGlobal('chrome', { runtime: { sendMessage, lastError: undefined } });
+    vi.stubGlobal('DataTransfer', MockDataTransfer);
+
+    injectYouTubePublishHelper();
+
+    await vi.waitFor(
+      () => {
+        expect(reports.some((r) => r.status === 'completed')).toBe(true);
+      },
+      { timeout: 6000 }
+    );
+
+    expect(publishAnywayClicked).toHaveBeenCalledTimes(1);
+    expect(okCancelClicked).not.toHaveBeenCalled();
+    const completed = reports.find((r) => r.status === 'completed');
+    expect(completed?.publishedUrl).toBe('https://youtu.be/AoU5qJ8cW11');
+  });
+
+  it('auto-confirms English fallback paper-dialog ("We are still checking your content" -> "Publish anyway")', async () => {
+    const payload = new Uint8Array([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70]);
+    const blob = new Blob([payload], { type: 'video/mp4' });
+
+    const fileInput = document.createElement('input');
+    fileInput.type = 'file';
+    fileInput.name = 'Filedata';
+    let attachedFiles: File[] = [];
+    Object.defineProperty(fileInput, 'files', {
+      configurable: true,
+      set(val: FileList) {
+        attachedFiles = Array.from(val);
+      },
+      get() {
+        return attachedFiles as unknown as FileList;
+      },
+    });
+    document.body.appendChild(fileInput);
+
+    const publishAnywayClicked = vi.fn();
+    const closeClicked = vi.fn();
+
+    fileInput.addEventListener('change', () => {
+      const titleBox = document.createElement('div');
+      titleBox.id = 'textbox';
+      titleBox.setAttribute('contenteditable', 'true');
+      const descBox = document.createElement('div');
+      descBox.id = 'textbox';
+      descBox.setAttribute('contenteditable', 'true');
+
+      const videoLink = document.createElement('a');
+      videoLink.href = 'https://youtu.be/EnTest12345';
+      videoLink.textContent = 'https://youtu.be/EnTest12345';
+
+      const nextBtn = document.createElement('button');
+      nextBtn.id = 'next-button';
+      nextBtn.addEventListener('click', () => {
+        const pubRadio = document.createElement('tp-yt-paper-radio-button');
+        pubRadio.setAttribute('name', 'PUBLIC');
+
+        const doneBtn = document.createElement('button');
+        doneBtn.id = 'done-button';
+        doneBtn.addEventListener('click', () => {
+          const paperDialog = document.createElement('tp-yt-paper-dialog');
+          paperDialog.innerHTML = '<h2>We\'re still checking your content</h2>';
+
+          const closeBtn = document.createElement('button');
+          closeBtn.textContent = 'Close';
+          closeBtn.addEventListener('click', closeClicked);
+
+          const publishBtn = document.createElement('button');
+          publishBtn.textContent = 'Publish anyway';
+          publishBtn.addEventListener('click', () => {
+            publishAnywayClicked();
+            paperDialog.style.display = 'none';
+            doneBtn.style.display = 'none';
+          });
+
+          paperDialog.appendChild(closeBtn);
+          paperDialog.appendChild(publishBtn);
+          document.body.appendChild(paperDialog);
+        });
+
+        document.body.appendChild(pubRadio);
+        document.body.appendChild(doneBtn);
+      });
+
+      document.body.appendChild(titleBox);
+      document.body.appendChild(descBox);
+      document.body.appendChild(videoLink);
+      document.body.appendChild(nextBtn);
+    });
+
+    const reports: Array<{ status: string; publishedUrl?: string }> = [];
+    const sendMessage = vi.fn((msg: Record<string, unknown>, cb?: (res: unknown) => void) => {
+      if (msg.type === 'GET_PENDING_PUBLISH_JOB') {
+        cb?.({
+          ok: true,
+          job: {
+            id: 'pub-yt-precheck-en',
+            mediaJobId: 'pub-media-precheck-en',
+            platform: 'youtube',
+            title: 'English Precheck Episode',
+            description: '00:00 Intro',
+            visibility: 'public',
+            autoSubmit: true,
+            fileName: 'precheck-en.mp4',
+            mimeType: 'video/mp4',
+            hasVideo: true,
+            videoSizeBytes: payload.byteLength,
+          },
+        });
+        return;
+      }
+      if (msg.type === 'GET_PENDING_PUBLISH_VIDEO_CHUNK') {
+        void readBlobChunkAsBase64(blob, (msg.offset as number) ?? 0, 1024).then((chunk) => {
+          cb?.({ ok: true, ...chunk });
+        });
+        return;
+      }
+      if (msg.type === 'REPORT_PUBLISH_RESULT') {
+        reports.push({
+          status: msg.status as string,
+          publishedUrl: msg.publishedUrl as string | undefined,
+        });
+        cb?.({ ok: true });
+      }
+    });
+
+    vi.stubGlobal('chrome', { runtime: { sendMessage, lastError: undefined } });
+    vi.stubGlobal('DataTransfer', MockDataTransfer);
+
+    injectYouTubePublishHelper();
+
+    await vi.waitFor(
+      () => {
+        expect(reports.some((r) => r.status === 'completed')).toBe(true);
+      },
+      { timeout: 6000 }
+    );
+
+    expect(publishAnywayClicked).toHaveBeenCalledTimes(1);
+    expect(closeClicked).not.toHaveBeenCalled();
+    const completed = reports.find((r) => r.status === 'completed');
+    expect(completed?.publishedUrl).toBe('https://youtu.be/EnTest12345');
+  });
+
   it('runs X.com full-auto flow, attaches video, clicks Post, and reports status URL', async () => {
     const payload = new Uint8Array([1, 2, 3, 4, 5]);
     const blob = new Blob([payload], { type: 'video/mp4' });
