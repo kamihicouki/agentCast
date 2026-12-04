@@ -58,6 +58,7 @@ interface PlayerPanelProps {
   onPublishX: () => void;
   onPublishBoth?: () => void;
   onDownloadMp4: () => void;
+  onDownloadThumbnail?: () => void;
   onCreateDemo: () => void;
   onGoToPatrol: () => void;
   // Optional one-click broadcast unit props
@@ -128,6 +129,7 @@ export function PlayerPanel({
   onPublishX,
   onPublishBoth,
   onDownloadMp4,
+  onDownloadThumbnail,
   onCreateDemo,
   onGoToPatrol,
   enabledSourceCount,
@@ -532,6 +534,16 @@ export function PlayerPanel({
               >
                 動画保存 (MP4)
               </button>
+              {onDownloadThumbnail && (
+                <button
+                  type="button"
+                  className="btn-secondary btn-compact"
+                  disabled={isExporting}
+                  onClick={onDownloadThumbnail}
+                >
+                  サムネイル保存 (PNG)
+                </button>
+              )}
               <button
                 type="button"
                 className="btn-secondary btn-compact"
