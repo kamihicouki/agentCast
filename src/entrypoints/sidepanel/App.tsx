@@ -41,6 +41,11 @@ import {
   buildYouTubeStudioUploadUrl,
   renderEpisodeToMp4,
 } from '../../shared/publish-utils';
+import {
+  downloadAgentCastBackup,
+  importAgentCastBackup,
+  parseAgentCastBackupJson,
+} from '../../shared/backup-utils';
 import { SettingsPanel } from './SettingsPanel';
 import { PatrolPanel } from './PatrolPanel';
 import { QueuePanel } from './QueuePanel';
@@ -200,6 +205,8 @@ function AgentCastStudio({ onRevokeConsent }: { onRevokeConsent?: () => Promise<
     ok: boolean;
     text: string;
   } | null>(null);
+  const [isBackupBusy, setIsBackupBusy] = useState<boolean>(false);
+  const [backupStatus, setBackupStatus] = useState<{ ok: boolean; text: string } | null>(null);
   const [publishStatus, setPublishStatus] = useState<PublishPipelineStatus | null>(null);
 
   const activeTurnRef = useRef<HTMLDivElement | null>(null);
@@ -797,6 +804,45 @@ function AgentCastStudio({ onRevokeConsent }: { onRevokeConsent?: () => Promise<
     }
   };
 
+  const handleExportBackup = async (opts: { includeAudio: boolean; includeApiKeys: boolean }) => {
+    setErrorBanner('');
+    setIsBackupBusy(true);
+    setBackupStatus(null);
+    try {
+      const { fileName, summary } = await downloadAgentCastBackup(opts);
+      const text = `エクスポート完了 (${fileName}): 番組 ${summary.episodes}件・音声 ${summary.chapterAudio}件・素材 ${summary.feedItems}件・レーダー ${summary.watchTargets}件`;
+      setBackupStatus({ ok: true, text });
+      showToast('バックアップを書き出しました');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setBackupStatus({ ok: false, text: `エクスポート失敗: ${msg}` });
+      setErrorBanner(msg);
+    } finally {
+      setIsBackupBusy(false);
+    }
+  };
+
+  const handleImportBackup = async (file: File) => {
+    setErrorBanner('');
+    setIsBackupBusy(true);
+    setBackupStatus(null);
+    try {
+      const text = await file.text();
+      const parsed = parseAgentCastBackupJson(text);
+      const summary = await importAgentCastBackup(parsed, { mode: 'merge' });
+      await refreshData();
+      const statusText = `インポート完了: 番組 ${summary.episodes}件・音声 ${summary.chapterAudio}件・素材 ${summary.feedItems}件・レーダー ${summary.watchTargets}件${summary.settingsRestored ? '・設定' : ''}を復元しました`;
+      setBackupStatus({ ok: true, text: statusText });
+      showToast('バックアップを復元しました');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setBackupStatus({ ok: false, text: `インポート失敗: ${msg}` });
+      setErrorBanner(msg);
+    } finally {
+      setIsBackupBusy(false);
+    }
+  };
+
   const enabledSourceCount = useMemo(() => {
     const removed = new Set(settings.removedBuiltinSources || []);
     const builtinEnabled = PATROL_SOURCE_IDS.filter(
@@ -1192,12 +1238,16 @@ function AgentCastStudio({ onRevokeConsent }: { onRevokeConsent?: () => Promise<
             openAiKeyVerifyStatus={openAiKeyVerifyStatus}
             isOrganizingGeminiNotebook={isOrganizingGeminiNotebook}
             geminiNotebookStatus={geminiNotebookStatus}
+            isBackupBusy={isBackupBusy}
+            backupStatus={backupStatus}
             onPatchSettings={handlePatchSettings}
             onStartGeminiKeySetup={handleStartGeminiKeySetup}
             onVerifyGeminiKey={handleVerifyGeminiKey}
             onStartOpenAiKeySetup={handleStartOpenAiKeySetup}
             onVerifyOpenAiKey={handleVerifyOpenAiKey}
             onOrganizeGeminiNotebook={handleOrganizeGeminiNotebook}
+            onExportBackup={handleExportBackup}
+            onImportBackup={handleImportBackup}
             onCreateDemo={handleCreateDemo}
             onGoToPatrol={() => {
               setTab('sources');
