@@ -17,10 +17,10 @@ MacBook + Bluetoothイヤホンでの「ながら聴き」に最適化されて�
 以下の **どちらかの方法** で一度だけ Chrome に読み込ませてください。
 
 ### 方法A：Google ドライブ（デスクトップ版）経由で自動同期【コマンド操作不要】
-1. MacBook に Google ドライブ（デスクトップ版）が入っている場合、マイドライブ内の `agentCast/extension-unpacked` フォルダがローカルに自動同期されます。
+1. MacBook に Google ドライブ（デスクトップ版）が入っている場合、マイドライブ内の `repo/agentCast/dist/<ブランチ名>`（`main` ブランチなら `repo/agentCast/dist/main`）フォルダがローカルに自動同期されます。
 2. Chrome で `chrome://extensions` を開き、右上の **「デベロッパー モード」を ON** にします。
-3. **「パッケージ化されていない拡張機能を読み込む」** をクリックし、同期された `agentCast/extension-unpacked` フォルダを選択します。
-4. 以降、クラウド側で `pnpm sync:gdrive` が実行されるたびに数秒でローカルへ同期され、Chrome 拡張機能が自動リロードされます。
+3. **「パッケージ化されていない拡張機能を読み込む」** をクリックし、同期された `repo/agentCast/dist/<ブランチ名>` フォルダを選択します。
+4. 以降、クラウド側で `pnpm sync:gdrive`（特定ブランチ指定時は `--branch <name>`）が実行されるたびに数秒でローカルへ同期され、Chrome 拡張機能が自動リロードされます。
 
 ### 方法B：GitHub クローン + ローカル監視スクリプト（またはローカル開発）
 ```bash

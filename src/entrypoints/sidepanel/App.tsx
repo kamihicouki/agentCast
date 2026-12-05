@@ -39,6 +39,7 @@ import {
 } from '../../shared/export-utils';
 import {
   buildYouTubeStudioUploadUrl,
+  renderEpisodeThumbnailPng,
   renderEpisodeToMp4,
 } from '../../shared/publish-utils';
 import { SettingsPanel } from './SettingsPanel';
@@ -588,6 +589,26 @@ function AgentCastStudio({ onRevokeConsent }: { onRevokeConsent?: () => Promise<
     }
   };
 
+  const handleDownloadThumbnail = async () => {
+    if (!displayedEpisode || isExporting) return;
+    setErrorBanner('');
+    setIsExporting(true);
+    try {
+      const { blob, fileName } = await renderEpisodeThumbnailPng(displayedEpisode);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = fileName;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+      showToast(`サムネイルを保存しました (${fileName})`);
+    } catch (err) {
+      setErrorBanner(`サムネイル生成エラー: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setIsExporting(false);
+    }
+  };
+
   const handleAutoPublish = async (platforms: ('youtube' | 'x')[]) => {
     if (!displayedEpisode || isExporting || publishStatus?.running) return;
     setErrorBanner('');
@@ -1107,6 +1128,7 @@ function AgentCastStudio({ onRevokeConsent }: { onRevokeConsent?: () => Promise<
             onPublishX={() => void handlePublishToX()}
             onPublishBoth={() => void handlePublishBoth()}
             onDownloadMp4={() => void handleDownloadMp4()}
+            onDownloadThumbnail={() => void handleDownloadThumbnail()}
             onCreateDemo={() => void handleCreateDemo()}
             onGoToPatrol={() => {
               setTab('sources');

@@ -9,9 +9,47 @@ const rootDir = path.resolve(__dirname, '..');
 const distDir = path.resolve(rootDir, 'dist/chrome-mv3');
 const cachePath = path.resolve(rootDir, '.gdrive-sync-cache.json');
 
-// Default to the project's connected agentCast Google Drive folder ID
-const ROOT_FOLDER_ID = process.env.AGENTCAST_GDRIVE_FOLDER_ID || '13GYShwk_2RgoA62j2cApLRTBfLruGMhJ';
-const TARGET_SUBFOLDER_NAME = 'extension-unpacked';
+// Default to My Drive/repo/agentCast/dist (My Drive root is deprecated)
+const DIST_FOLDER_ID =
+  process.env.AGENTCAST_GDRIVE_DIST_FOLDER_ID ||
+  process.env.AGENTCAST_GDRIVE_FOLDER_ID ||
+  '1aceEe4Evu3pJ1j-647l0d1PtaEGkJF9Y';
+
+function sanitizeBranchFolderName(branch) {
+  const cleaned = String(branch || '')
+    .trim()
+    .replace(/[\\/\s]+/g, '-')
+    .replace(/[^A-Za-z0-9._-]/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '');
+  return cleaned || 'main';
+}
+
+function detectGitBranch() {
+  try {
+    const branch = execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
+      cwd: rootDir,
+      encoding: 'utf8',
+    }).trim();
+    if (branch && branch !== 'HEAD') return branch;
+  } catch {
+    // Fallback to main when git metadata is unavailable
+  }
+  return 'main';
+}
+
+function resolveTargetSubfolderName(argv = process.argv.slice(2)) {
+  const branchFlagIdx = argv.indexOf('--branch');
+  if (branchFlagIdx !== -1 && argv[branchFlagIdx + 1]) {
+    return sanitizeBranchFolderName(argv[branchFlagIdx + 1]);
+  }
+  if (process.env.AGENTCAST_GDRIVE_TARGET_SUBFOLDER) {
+    return sanitizeBranchFolderName(process.env.AGENTCAST_GDRIVE_TARGET_SUBFOLDER);
+  }
+  return sanitizeBranchFolderName(detectGitBranch());
+}
+
+const TARGET_SUBFOLDER_NAME = resolveTargetSubfolderName();
 
 function runGdrive(args) {
   const out = execFileSync('gdrive', args, { encoding: 'utf8' });
@@ -68,28 +106,38 @@ function sha256File(absPath) {
   return crypto.createHash('sha256').update(fs.readFileSync(absPath)).digest('hex');
 }
 
-function loadCache() {
+function loadAllCache() {
   if (!fs.existsSync(cachePath)) {
-    return { folders: {}, files: {} };
+    return { targets: {} };
   }
   try {
-    return JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+    const parsed = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+    if (parsed && typeof parsed === 'object' && parsed.targets && typeof parsed.targets === 'object') {
+      return parsed;
+    }
+    return { targets: {} };
   } catch {
-    return { folders: {}, files: {} };
+    return { targets: {} };
   }
 }
 
-function saveCache(cache) {
-  fs.writeFileSync(cachePath, JSON.stringify(cache, null, 2));
+function saveAllCache(allCache) {
+  fs.writeFileSync(cachePath, JSON.stringify(allCache, null, 2));
 }
 
 if (!fs.existsSync(distDir)) {
   throw new Error(`dist/chrome-mv3 does not exist. Run "pnpm build" first.`);
 }
 
-console.log(`[sync-gdrive] Syncing dist/chrome-mv3 -> Google Drive (agentCast/${TARGET_SUBFOLDER_NAME}/)...`);
-const cache = loadCache();
-const unpackedRootId = ensureSubfolder(ROOT_FOLDER_ID, TARGET_SUBFOLDER_NAME);
+const cacheKey = `${DIST_FOLDER_ID}/${TARGET_SUBFOLDER_NAME}`;
+console.log(
+  `[sync-gdrive] Syncing dist/chrome-mv3 -> Google Drive (repo/agentCast/dist/${TARGET_SUBFOLDER_NAME}/)...`
+);
+const allCache = loadAllCache();
+const cache = allCache.targets[cacheKey] || { folders: {}, files: {} };
+allCache.targets[cacheKey] = cache;
+
+const unpackedRootId = ensureSubfolder(DIST_FOLDER_ID, TARGET_SUBFOLDER_NAME);
 cache.folders[''] = unpackedRootId;
 
 const allRelFiles = collectFilesRel(distDir);
@@ -161,7 +209,7 @@ for (const relPath of orderedRelFiles) {
   uploadedCount++;
 }
 
-saveCache(cache);
+saveAllCache(allCache);
 console.log(
-  `[sync-gdrive] Done! (${uploadedCount} synced, ${skippedCount} unchanged). Unpacked folder ID: ${unpackedRootId}`
+  `[sync-gdrive] Done! (${uploadedCount} synced, ${skippedCount} unchanged). Target folder: repo/agentCast/dist/${TARGET_SUBFOLDER_NAME} (${unpackedRootId})`
 );
