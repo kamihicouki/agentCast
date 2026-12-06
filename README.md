@@ -23,7 +23,7 @@ MacBook + Bluetoothイヤホンでの「ながら聴き」に最適化されて�
    - 親フォルダを変更する場合は `AGENTCAST_GDRIVE_DIST_FOLDER_ID` を使用してください（旧 `AGENTCAST_GDRIVE_FOLDER_ID` は廃止済みです）。
 2. Chrome で `chrome://extensions` を開き、右上の **「デベロッパー モード」を ON** にします。
 3. **「パッケージ化されていない拡張機能を読み込む」** をクリックし、手順1の規則に対応する `repo/agentCast/dist/<同期フォルダ名>`（通常運用は `repo/agentCast/dist/main`）を選択します。
-4. 以降、クラウド側で `pnpm sync:gdrive`（特定フォルダ指定時は `node scripts/sync-gdrive.mjs --branch <name>`）が実行されるたびに数秒でローカルへ同期され、Chrome 拡張機能が自動リロードされます。
+4. 以降、クラウド側で `pnpm sync:gdrive`（特定フォルダ指定時は `pnpm build && node scripts/sync-gdrive.mjs --branch <name>`）が実行されるたびに数秒でローカルへ同期され、Chrome 拡張機能が自動リロードされます。
 
 ### 方法B：GitHub クローン + ローカル監視スクリプト（またはローカル開発）
 ```bash

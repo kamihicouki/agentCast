@@ -854,10 +854,23 @@ function AgentCastStudio({ onRevokeConsent }: { onRevokeConsent?: () => Promise<
       const summary = await importAgentCastBackup(parsed, { mode: 'merge' });
       committedRecords = true;
 
+      let scheduleDisabledDueToPermissions = false;
       if (summary.settingsRestored) {
+        const mergedForPermCheck: ExtensionSettings = {
+          ...settings,
+          ...parsed.settings,
+        };
         const runtimePatch: Partial<ExtensionSettings> = {};
         if (typeof parsed.settings.autoScheduleEnabled === 'boolean') {
-          runtimePatch.autoScheduleEnabled = parsed.settings.autoScheduleEnabled;
+          if (
+            parsed.settings.autoScheduleEnabled &&
+            !(await ensureHostPermissionsForUrls(patrolPermissionUrls(mergedForPermCheck)))
+          ) {
+            runtimePatch.autoScheduleEnabled = false;
+            scheduleDisabledDueToPermissions = true;
+          } else {
+            runtimePatch.autoScheduleEnabled = parsed.settings.autoScheduleEnabled;
+          }
         }
         if (typeof parsed.settings.autoScheduleTime === 'string') {
           runtimePatch.autoScheduleTime = parsed.settings.autoScheduleTime;
@@ -886,8 +899,14 @@ function AgentCastStudio({ onRevokeConsent }: { onRevokeConsent?: () => Promise<
         return;
       }
 
-      const statusText = `インポート完了: 番組 ${summary.episodes}件・音声 ${summary.chapterAudio}件・素材 ${summary.feedItems}件・レーダー ${summary.watchTargets}件${summary.settingsRestored ? '・設定' : ''}を復元しました`;
-      setBackupStatus({ ok: true, text: statusText });
+      const permNote = scheduleDisabledDueToPermissions
+        ? '（※巡回先サイトの権限が未許可のため自動巡回は OFF で復元しました。設定タブから再度 ON にできます）'
+        : '';
+      const statusText = `インポート完了: 番組 ${summary.episodes}件・音声 ${summary.chapterAudio}件・素材 ${summary.feedItems}件・レーダー ${summary.watchTargets}件${summary.settingsRestored ? '・設定' : ''}を復元しました${permNote}`;
+      setBackupStatus({ ok: !scheduleDisabledDueToPermissions, text: statusText });
+      if (scheduleDisabledDueToPermissions) {
+        setErrorBanner('定時巡回に必要なサイトへのアクセス権限がないため、自動巡回を OFF に変更して復元しました。');
+      }
       showToast('バックアップを復元しました');
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
