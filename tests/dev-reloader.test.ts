@@ -46,7 +46,6 @@ describe('dev-reloader infinite-reload loop guard', () => {
     const staleRunningId = '0.9.0-1000';
     const diskMeta = makeMeta('0.9.0-2000');
 
-    // First detection triggers reload and records the attempted buildId
     const first = await checkDevBuildUpdateOnce(() => false, {
       runningBuildId: staleRunningId,
       fetchMeta: async () => diskMeta,
@@ -57,7 +56,6 @@ describe('dev-reloader infinite-reload loop guard', () => {
     expect(reload).toHaveBeenCalledTimes(1);
     expect(store[DEV_RELOADER_LAST_ATTEMPT_KEY]).toBe('0.9.0-2000');
 
-    // Second boot with the same stale runningBuildId suppresses reload instead of looping
     const second = await checkDevBuildUpdateOnce(() => false, {
       runningBuildId: staleRunningId,
       fetchMeta: async () => diskMeta,
@@ -68,7 +66,6 @@ describe('dev-reloader infinite-reload loop guard', () => {
     expect(reload).toHaveBeenCalledTimes(1);
     expect(notifyPending).toHaveBeenCalledWith(diskMeta);
 
-    // When a brand-new buildId arrives later, reload triggers once again
     const newerMeta = makeMeta('0.9.0-3000');
     const third = await checkDevBuildUpdateOnce(() => false, {
       runningBuildId: staleRunningId,
@@ -79,6 +76,68 @@ describe('dev-reloader infinite-reload loop guard', () => {
     expect(third).toBe('reloaded');
     expect(reload).toHaveBeenCalledTimes(2);
     expect(store[DEV_RELOADER_LAST_ATTEMPT_KEY]).toBe('0.9.0-3000');
+  });
+
+  it('falls back to manual notification without reloading when storage.local read or write fails', async () => {
+    const reload = vi.fn();
+    const notifyPending = vi.fn();
+    const diskMeta = makeMeta('0.9.0-2000');
+
+    vi.mocked(chrome.storage.local.get).mockRejectedValueOnce(new Error('storage unavailable'));
+    const readFail = await checkDevBuildUpdateOnce(() => false, {
+      runningBuildId: '0.9.0-1000',
+      fetchMeta: async () => diskMeta,
+      reload,
+      notifyPending,
+    });
+    expect(readFail).toBe('suppressed_loop');
+    expect(reload).not.toHaveBeenCalled();
+    expect(notifyPending).toHaveBeenCalledWith(diskMeta);
+
+    vi.mocked(chrome.storage.local.set).mockRejectedValueOnce(new Error('quota exceeded'));
+    const writeFail = await checkDevBuildUpdateOnce(() => false, {
+      runningBuildId: '0.9.0-1000',
+      fetchMeta: async () => diskMeta,
+      reload,
+      notifyPending,
+    });
+    expect(writeFail).toBe('suppressed_loop');
+    expect(reload).not.toHaveBeenCalled();
+    expect(notifyPending).toHaveBeenCalledTimes(2);
+  });
+
+  it('defers reload and rolls back the marker if busy becomes true while persisting the guard', async () => {
+    const reload = vi.fn();
+    const notifyPending = vi.fn();
+    const diskMeta = makeMeta('0.9.0-2000');
+    let busy = false;
+
+    vi.mocked(chrome.storage.local.set).mockImplementationOnce(async (patch: Record<string, unknown>) => {
+      Object.assign(store, patch);
+      busy = true;
+    });
+
+    const deferred = await checkDevBuildUpdateOnce(() => busy, {
+      runningBuildId: '0.9.0-1000',
+      fetchMeta: async () => diskMeta,
+      reload,
+      notifyPending,
+    });
+    expect(deferred).toBe('deferred_busy');
+    expect(reload).not.toHaveBeenCalled();
+    expect(notifyPending).toHaveBeenCalledWith(diskMeta);
+    expect(store[DEV_RELOADER_LAST_ATTEMPT_KEY]).toBeUndefined();
+
+    // Once idle again, the same buildId can still auto-reload cleanly
+    busy = false;
+    const reloaded = await checkDevBuildUpdateOnce(() => busy, {
+      runningBuildId: '0.9.0-1000',
+      fetchMeta: async () => diskMeta,
+      reload,
+      notifyPending,
+    });
+    expect(reloaded).toBe('reloaded');
+    expect(reload).toHaveBeenCalledTimes(1);
   });
 
   it('clears the last-attempt marker once runningBuildId matches build-meta.json', async () => {

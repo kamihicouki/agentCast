@@ -31,25 +31,26 @@ async function fetchDiskBuildMeta(): Promise<BuildMeta | null> {
   }
 }
 
-async function readLastAttemptedBuildId(): Promise<string> {
+async function readLastAttemptedBuildId(): Promise<{ ok: boolean; value: string }> {
   try {
     const stored = await chrome.storage.local.get(DEV_RELOADER_LAST_ATTEMPT_KEY);
     const value = stored?.[DEV_RELOADER_LAST_ATTEMPT_KEY];
-    return typeof value === 'string' ? value : '';
+    return { ok: true, value: typeof value === 'string' ? value : '' };
   } catch {
-    return '';
+    return { ok: false, value: '' };
   }
 }
 
-async function writeLastAttemptedBuildId(buildId: string): Promise<void> {
+async function writeLastAttemptedBuildId(buildId: string): Promise<boolean> {
   try {
     if (!buildId) {
       await chrome.storage.local.remove(DEV_RELOADER_LAST_ATTEMPT_KEY);
     } else {
       await chrome.storage.local.set({ [DEV_RELOADER_LAST_ATTEMPT_KEY]: buildId });
     }
+    return true;
   } catch {
-    // Ignore storage failures in dev reloader
+    return false;
   }
 }
 
@@ -62,7 +63,8 @@ export function getDevBuildStatus(): DevBuildStatus {
 
 /**
  * Checks build-meta.json once against the compile-time build ID and reloads at most once per target buildId.
- * Prevents infinite reload loops if build-meta.json and background.js are momentarily out of sync on Drive.
+ * Prevents infinite reload loops if build-meta.json and background.js are momentarily out of sync on Drive
+ * or if chrome.storage.local is unavailable.
  */
 export async function checkDevBuildUpdateOnce(
   isBusyFn: () => boolean,
@@ -106,9 +108,17 @@ export async function checkDevBuildUpdateOnce(
         .catch(() => {});
     });
 
-  // Guard against infinite reload loops when background.js lags behind build-meta.json on Drive sync.
+  // Guard against infinite reload loops when background.js lags behind build-meta.json on Drive sync
+  // or when storage cannot be verified/written.
   const lastAttempted = await readLastAttemptedBuildId();
-  if (lastAttempted === latest.buildId) {
+  if (!lastAttempted.ok) {
+    console.warn(
+      `[agentCast dev-reloader] Unable to read reload guard state for ${latest.buildId}. Falling back to manual update notice.`
+    );
+    notify(latest);
+    return 'suppressed_loop';
+  }
+  if (lastAttempted.value === latest.buildId) {
     console.warn(
       `[agentCast dev-reloader] Reload for ${latest.buildId} already attempted while running ${activeId}. Suppressing repeat reload to prevent loop.`
     );
@@ -116,17 +126,32 @@ export async function checkDevBuildUpdateOnce(
     return 'suppressed_loop';
   }
 
-  if (!isBusyFn()) {
-    await writeLastAttemptedBuildId(latest.buildId);
-    console.log(
-      `[agentCast dev-reloader] New build detected (${activeId} -> ${latest.buildId}). Reloading extension...`
-    );
-    (deps?.reload ?? (() => chrome.runtime.reload()))();
-    return 'reloaded';
+  if (isBusyFn()) {
+    notify(latest);
+    return 'deferred_busy';
   }
 
-  notify(latest);
-  return 'deferred_busy';
+  const saved = await writeLastAttemptedBuildId(latest.buildId);
+  if (!saved) {
+    console.warn(
+      `[agentCast dev-reloader] Unable to persist reload guard state for ${latest.buildId}. Falling back to manual update notice.`
+    );
+    notify(latest);
+    return 'suppressed_loop';
+  }
+
+  // Re-check busy state right before reloading in case playback or a job started during storage write.
+  if (isBusyFn()) {
+    await writeLastAttemptedBuildId('');
+    notify(latest);
+    return 'deferred_busy';
+  }
+
+  console.log(
+    `[agentCast dev-reloader] New build detected (${activeId} -> ${latest.buildId}). Reloading extension...`
+  );
+  (deps?.reload ?? (() => chrome.runtime.reload()))();
+  return 'reloaded';
 }
 
 /**
