@@ -42,7 +42,7 @@ import {
 } from '../src/shared/backup-utils';
 
 describe('backup-utils parsing, validation & security defaults', () => {
-  it('parses a valid AgentCastBackupV1 JSON payload with episode chapters', () => {
+  it('parses a valid AgentCastBackupV1 JSON payload with complete collection structures', () => {
     const raw = JSON.stringify({
       format: BACKUP_FORMAT_ID,
       version: BACKUP_FORMAT_VERSION,
@@ -76,9 +76,30 @@ describe('backup-utils parsing, validation & security defaults', () => {
           dataBase64: 'UklGRg==',
         },
       ],
-      feedItems: [{ id: 'fi-1', title: '記事1' }],
-      watchTargets: [{ id: 'wt-1', label: 'YouTubeCh' }],
-      videoDigests: [{ videoId: 'vid-1', summary: '要約' }],
+      feedItems: [{ id: 'fi-1', title: '記事1', url: 'https://example.com/1' }],
+      watchTargets: [
+        {
+          id: 'yt:UC123',
+          platform: 'youtube',
+          name: 'YouTubeCh',
+          url: 'https://www.youtube.com/channel/UC123',
+          enabled: true,
+          addedAt: '2026-12-05T08:00:00.000Z',
+          lastSeenItemIds: [],
+          newCount: 0,
+          latestItems: [],
+          status: 'quiet',
+        },
+      ],
+      videoDigests: [
+        {
+          videoId: 'vid-1',
+          url: 'https://www.youtube.com/watch?v=vid-1',
+          title: '動画1',
+          summary: ['要点1'],
+          keyPoints: [],
+        },
+      ],
     });
 
     const parsed = parseAgentCastBackupJson(raw);
@@ -95,7 +116,7 @@ describe('backup-utils parsing, validation & security defaults', () => {
     expect(parsed.videoDigests).toHaveLength(1);
   });
 
-  it('rejects malformed JSON, unsupported versions, and episodes missing chapters', () => {
+  it('rejects malformed JSON, unsupported versions, and records missing required collection fields', () => {
     expect(() => parseAgentCastBackupJson('{bad-json')).toThrow(/JSON/);
     expect(() =>
       parseAgentCastBackupJson(JSON.stringify({ format: 'other', version: 1 }))
@@ -117,16 +138,28 @@ describe('backup-utils parsing, validation & security defaults', () => {
         JSON.stringify({
           format: BACKUP_FORMAT_ID,
           version: BACKUP_FORMAT_VERSION,
-          episodes: [
+          watchTargets: [
             {
-              id: 'ep-broken-ch',
-              title: '不正チャプター',
-              chapters: [{ id: 'ch-0', index: 0, title: 'turns欠落' }],
+              id: 'yt:broken',
+              platform: 'youtube',
+              name: 'BrokenTarget',
+              url: 'https://www.youtube.com/@broken',
+              enabled: true,
+              status: 'active',
             },
           ],
         })
       )
-    ).toThrow(/chapters\[0\]/);
+    ).toThrow(/watchTargets\[0\]/);
+    expect(() =>
+      parseAgentCastBackupJson(
+        JSON.stringify({
+          format: BACKUP_FORMAT_ID,
+          version: BACKUP_FORMAT_VERSION,
+          videoDigests: [{ videoId: 'vid-broken', url: 'https://youtu.be/x', title: 't' }],
+        })
+      )
+    ).toThrow(/videoDigests\[0\]/);
   });
 
   it('redacts API keys by default when exporting unless includeApiKeys: true is passed', async () => {

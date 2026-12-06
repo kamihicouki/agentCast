@@ -138,22 +138,74 @@ function validateChapterAudioArray(raw: unknown): SerializedChapterAudio[] {
   return raw as SerializedChapterAudio[];
 }
 
-function validateKeyedRecordArray<T>(
-  raw: unknown,
-  fieldName: string,
-  keyProp: string
-): T[] {
+function validateFeedItemsArray(raw: unknown): FeedItem[] {
   if (raw === undefined) return [];
   if (!Array.isArray(raw)) {
-    throw new Error(`バックアップ内の ${fieldName} が配列ではありません。`);
+    throw new Error('バックアップ内の feedItems が配列ではありません。');
   }
   for (let i = 0; i < raw.length; i++) {
     const item = raw[i];
-    if (!isPlainRecord(item) || typeof item[keyProp] !== 'string' || !(item[keyProp] as string).trim()) {
-      throw new Error(`バックアップ内の ${fieldName}[${i}] に有効な ${keyProp} がありません。`);
+    if (
+      !isPlainRecord(item) ||
+      typeof item.id !== 'string' ||
+      !item.id.trim() ||
+      typeof item.title !== 'string' ||
+      typeof item.url !== 'string'
+    ) {
+      throw new Error(`バックアップ内の feedItems[${i}] に必須フィールド（id / title / url）がありません。`);
     }
   }
-  return raw as T[];
+  return raw as FeedItem[];
+}
+
+function validateWatchTargetsArray(raw: unknown): WatchTarget[] {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw)) {
+    throw new Error('バックアップ内の watchTargets が配列ではありません。');
+  }
+  for (let i = 0; i < raw.length; i++) {
+    const item = raw[i];
+    if (
+      !isPlainRecord(item) ||
+      typeof item.id !== 'string' ||
+      !item.id.trim() ||
+      (item.platform !== 'youtube' && item.platform !== 'x') ||
+      typeof item.name !== 'string' ||
+      typeof item.url !== 'string' ||
+      typeof item.enabled !== 'boolean' ||
+      !Array.isArray(item.latestItems) ||
+      !Array.isArray(item.lastSeenItemIds)
+    ) {
+      throw new Error(
+        `バックアップ内の watchTargets[${i}] の構造が不正です（latestItems / lastSeenItemIds を含む必須フィールドが必要です）。`
+      );
+    }
+  }
+  return raw as WatchTarget[];
+}
+
+function validateVideoDigestsArray(raw: unknown): VideoDigest[] {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw)) {
+    throw new Error('バックアップ内の videoDigests が配列ではありません。');
+  }
+  for (let i = 0; i < raw.length; i++) {
+    const item = raw[i];
+    if (
+      !isPlainRecord(item) ||
+      typeof item.videoId !== 'string' ||
+      !item.videoId.trim() ||
+      typeof item.url !== 'string' ||
+      typeof item.title !== 'string' ||
+      !Array.isArray(item.summary) ||
+      !Array.isArray(item.keyPoints)
+    ) {
+      throw new Error(
+        `バックアップ内の videoDigests[${i}] の構造が不正です（summary / keyPoints 配列を含む必須フィールドが必要です）。`
+      );
+    }
+  }
+  return raw as VideoDigest[];
 }
 
 /**
@@ -242,9 +294,9 @@ export function parseAgentCastBackupJson(jsonText: string): AgentCastBackupV1 {
     settings: parsed.settings ? (parsed.settings as Partial<ExtensionSettings>) : {},
     episodes: validateEpisodesArray(parsed.episodes),
     chapterAudio: validateChapterAudioArray(parsed.chapterAudio),
-    feedItems: validateKeyedRecordArray<FeedItem>(parsed.feedItems, 'feedItems', 'id'),
-    watchTargets: validateKeyedRecordArray<WatchTarget>(parsed.watchTargets, 'watchTargets', 'id'),
-    videoDigests: validateKeyedRecordArray<VideoDigest>(parsed.videoDigests, 'videoDigests', 'videoId'),
+    feedItems: validateFeedItemsArray(parsed.feedItems),
+    watchTargets: validateWatchTargetsArray(parsed.watchTargets),
+    videoDigests: validateVideoDigestsArray(parsed.videoDigests),
   };
 }
 

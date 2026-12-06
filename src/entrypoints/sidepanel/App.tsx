@@ -856,21 +856,17 @@ function AgentCastStudio({ onRevokeConsent }: { onRevokeConsent?: () => Promise<
 
       let scheduleDisabledDueToPermissions = false;
       if (summary.settingsRestored) {
-        const mergedForPermCheck: ExtensionSettings = {
-          ...settings,
-          ...parsed.settings,
-        };
+        const savedSettings = await getSettings();
         const runtimePatch: Partial<ExtensionSettings> = {};
-        if (typeof parsed.settings.autoScheduleEnabled === 'boolean') {
-          if (
-            parsed.settings.autoScheduleEnabled &&
-            !(await ensureHostPermissionsForUrls(patrolPermissionUrls(mergedForPermCheck)))
-          ) {
+        if (savedSettings.autoScheduleEnabled) {
+          if (!(await ensureHostPermissionsForUrls(patrolPermissionUrls(savedSettings)))) {
             runtimePatch.autoScheduleEnabled = false;
             scheduleDisabledDueToPermissions = true;
-          } else {
-            runtimePatch.autoScheduleEnabled = parsed.settings.autoScheduleEnabled;
+          } else if (typeof parsed.settings.autoScheduleEnabled === 'boolean') {
+            runtimePatch.autoScheduleEnabled = true;
           }
+        } else if (typeof parsed.settings.autoScheduleEnabled === 'boolean') {
+          runtimePatch.autoScheduleEnabled = false;
         }
         if (typeof parsed.settings.autoScheduleTime === 'string') {
           runtimePatch.autoScheduleTime = parsed.settings.autoScheduleTime;
