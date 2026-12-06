@@ -847,18 +847,63 @@ function AgentCastStudio({ onRevokeConsent }: { onRevokeConsent?: () => Promise<
     setErrorBanner('');
     setIsBackupBusy(true);
     setBackupStatus(null);
+    let committedRecords = false;
     try {
       const text = await file.text();
       const parsed = parseAgentCastBackupJson(text);
       const summary = await importAgentCastBackup(parsed, { mode: 'merge' });
+      committedRecords = true;
+
+      if (summary.settingsRestored) {
+        const runtimePatch: Partial<ExtensionSettings> = {};
+        if (typeof parsed.settings.autoScheduleEnabled === 'boolean') {
+          runtimePatch.autoScheduleEnabled = parsed.settings.autoScheduleEnabled;
+        }
+        if (typeof parsed.settings.autoScheduleTime === 'string') {
+          runtimePatch.autoScheduleTime = parsed.settings.autoScheduleTime;
+        }
+        if (
+          parsed.settings.sidePanelScope === 'window' ||
+          parsed.settings.sidePanelScope === 'tab'
+        ) {
+          runtimePatch.sidePanelScope = parsed.settings.sidePanelScope;
+        }
+        const res = await chrome.runtime.sendMessage({
+          type: 'UPDATE_SETTINGS',
+          settings: runtimePatch,
+        } satisfies RuntimeRequest);
+        if (!res?.ok) {
+          throw new Error(res?.error || '復元した設定のバックグラウンド反映に失敗しました。');
+        }
+      }
+
       await refreshData();
+
+      if (summary.settingsError) {
+        const partialMsg = `一部完了: 番組 ${summary.episodes}件・音声 ${summary.chapterAudio}件・素材 ${summary.feedItems}件・レーダー ${summary.watchTargets}件は復元しましたが、設定の保存に失敗しました (${summary.settingsError})`;
+        setBackupStatus({ ok: false, text: partialMsg });
+        setErrorBanner(partialMsg);
+        return;
+      }
+
       const statusText = `インポート完了: 番組 ${summary.episodes}件・音声 ${summary.chapterAudio}件・素材 ${summary.feedItems}件・レーダー ${summary.watchTargets}件${summary.settingsRestored ? '・設定' : ''}を復元しました`;
       setBackupStatus({ ok: true, text: statusText });
       showToast('バックアップを復元しました');
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      setBackupStatus({ ok: false, text: `インポート失敗: ${msg}` });
-      setErrorBanner(msg);
+      if (committedRecords) {
+        try {
+          await refreshData();
+        } catch {
+          // Ignore secondary refresh error
+        }
+        const postMsg = `一部完了（データは保存済み・再反映エラー）: ${msg}`;
+        setBackupStatus({ ok: false, text: postMsg });
+        setErrorBanner(postMsg);
+      } else {
+        setBackupStatus({ ok: false, text: `インポート失敗: ${msg}` });
+        setErrorBanner(msg);
+      }
     } finally {
       setIsBackupBusy(false);
     }

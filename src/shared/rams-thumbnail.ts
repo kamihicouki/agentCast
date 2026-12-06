@@ -85,6 +85,22 @@ function truncateByUnits(text: string, maxUnits: number): string {
   return `${out.trimEnd()}…`;
 }
 
+function forceEllipsisWithinUnits(text: string, maxUnits: number): string {
+  const stripped = text.trimEnd().replace(/…+$/, '');
+  if (estimateDisplayUnits(stripped) + 1.0 <= maxUnits) {
+    return `${stripped}…`;
+  }
+  let out = '';
+  let units = 0;
+  for (const ch of Array.from(stripped)) {
+    const w = (ch.codePointAt(0) ?? 0) <= 0x00ff ? 0.56 : 1.0;
+    if (units + w > maxUnits - 1.0) break;
+    out += ch;
+    units += w;
+  }
+  return `${out.trimEnd()}…`;
+}
+
 function wrapByUnits(text: string, maxUnitsPerLine: number, maxLines: number): string[] {
   const lines: string[] = [];
   let current = '';
@@ -98,7 +114,7 @@ function wrapByUnits(text: string, maxUnitsPerLine: number, maxLines: number): s
       lines.push(current.trimEnd());
       if (lines.length >= maxLines) {
         const last = lines[maxLines - 1];
-        lines[maxLines - 1] = truncateByUnits(last, maxUnitsPerLine - 0.2);
+        lines[maxLines - 1] = forceEllipsisWithinUnits(last, maxUnitsPerLine);
         return lines;
       }
       current = ch === ' ' ? '' : ch;

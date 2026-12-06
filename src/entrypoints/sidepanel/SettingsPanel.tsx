@@ -69,7 +69,7 @@ export function SettingsPanel({
   onRevokeConsent,
 }: SettingsPanelProps) {
   const [includeAudio, setIncludeAudio] = useState(true);
-  const [includeApiKeys, setIncludeApiKeys] = useState(true);
+  const [includeApiKeys, setIncludeApiKeys] = useState(false);
   const importInputRef = useRef<HTMLInputElement | null>(null);
   const isAiReady =
     settings.aiMode === 'web_chatgpt' ||
@@ -217,7 +217,7 @@ export function SettingsPanel({
             <a href={PRIVACY_POLICY_URL} target="_blank" rel="noreferrer">
               プライバシーポリシー
             </a>{' '}
-            <button type="button" className="btn-ghost" onClick={onRevokeConsent}>
+            <button type="button" className="btn-ghost" disabled={Boolean(isBackupBusy || isJobRunning)} onClick={onRevokeConsent}>
               データ取り扱いの同意を取り消す
             </button>
           </p>
@@ -776,22 +776,24 @@ export function SettingsPanel({
           <p className="field-hint" style={{ marginTop: 4 }}>
             設定・番組台本・音声・巡回キュー・動向レーダーを json ファイルで書き出し／復元します。別フォルダや別ブランチへの移行に使えます。
           </p>
-          <div className="toggle-row">
+          <label className="toggle-row" htmlFor="backup-include-audio">
             <span>音声データも含める</span>
             <input
+              id="backup-include-audio"
               type="checkbox"
               checked={includeAudio}
               onChange={(e) => setIncludeAudio(e.target.checked)}
             />
-          </div>
-          <div className="toggle-row">
-            <span>api キーも含める</span>
+          </label>
+          <label className="toggle-row" htmlFor="backup-include-api-keys">
+            <span>api キーも含める（移行時のみ推奨）</span>
             <input
+              id="backup-include-api-keys"
               type="checkbox"
               checked={includeApiKeys}
               onChange={(e) => setIncludeApiKeys(e.target.checked)}
             />
-          </div>
+          </label>
           <div className="action-row-2" style={{ marginTop: 10 }}>
             {onExportBackup && (
               <button

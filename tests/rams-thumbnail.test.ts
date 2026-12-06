@@ -11,7 +11,7 @@ function makeSampleEpisode(overrides: Partial<PodcastEpisode> = {}): PodcastEpis
     id: 'ep-20261204',
     title: '国産LLM「PHOTON」＆RSA暗号解読せず・神戸全国初の空室税可決とSNS年齢制限見送り',
     subtitle: 'OpenAIとAnthropicのRSA暗号検証報告、国産フルスクラッチLLMやGo製WordPress、神戸の空室税可決を解説',
-    createdAt: '2026-12-04T05:00:00.000Z',
+    createdAt: '2026-12-04T12:00:00.000Z',
     providerLabel: 'Gemini',
     ttsEngineLabel: 'Gemini TTS',
     sourceCount: 5,
@@ -76,6 +76,24 @@ describe('rams-braun-ui thumbnail generator', () => {
     expect(copy.headlineLines.join('')).not.toMatch(/[!！]/);
     expect(copy.subline).toContain('国産LLM「PHOTON」');
     expect(copy.subline).not.toContain('オープニング');
+  });
+
+  it('always appends an ellipsis when wrapping truncates characters beyond 2 lines while keeping <=2-line titles intact', () => {
+    const fitting = extractThumbnailCopy(
+      makeSampleEpisode({
+        title: '自律型エージェントの安全性検証と運用設計',
+      })
+    );
+    expect(fitting.headlineLines).toHaveLength(2);
+    expect(fitting.headlineLines[1].endsWith('…')).toBe(false);
+
+    const overflowing = extractThumbnailCopy(
+      makeSampleEpisode({
+        title: '自律型エージェントの本番環境への即時全面導入はまだ実施しない方針を発表',
+      })
+    );
+    expect(overflowing.headlineLines).toHaveLength(2);
+    expect(overflowing.headlineLines[1].endsWith('…')).toBe(true);
   });
 
   it('generates a strict rams-braun-ui 1280x720 SVG free of gradients, glows, uppercase UI labels, and bold 600+ weights', () => {
