@@ -18,6 +18,7 @@ let currentBuild: BuildMeta | null = RUNNING_BUILD_ID
     }
   : null;
 let pendingBuild: BuildMeta | null = null;
+let pendingRollbackBuildId: string | null = null;
 let pollTimer: ReturnType<typeof setInterval> | null = null;
 
 async function fetchDiskBuildMeta(): Promise<BuildMeta | null> {
@@ -87,7 +88,9 @@ export async function checkDevBuildUpdateOnce(
   } else if (latest.buildId === runningId) {
     currentBuild = latest;
     pendingBuild = null;
-    await writeLastAttemptedBuildId('');
+    if (await writeLastAttemptedBuildId('')) {
+      pendingRollbackBuildId = null;
+    }
     return 'matched';
   }
 
@@ -108,6 +111,13 @@ export async function checkDevBuildUpdateOnce(
         .catch(() => {});
     });
 
+  // Retry clearing any deferred-busy guard whose rollback previously failed.
+  if (pendingRollbackBuildId) {
+    if (await writeLastAttemptedBuildId('')) {
+      pendingRollbackBuildId = null;
+    }
+  }
+
   // Guard against infinite reload loops when background.js lags behind build-meta.json on Drive sync
   // or when storage cannot be verified/written.
   const lastAttempted = await readLastAttemptedBuildId();
@@ -118,7 +128,7 @@ export async function checkDevBuildUpdateOnce(
     notify(latest);
     return 'suppressed_loop';
   }
-  if (lastAttempted.value === latest.buildId) {
+  if (lastAttempted.value === latest.buildId && pendingRollbackBuildId !== latest.buildId) {
     console.warn(
       `[agentCast dev-reloader] Reload for ${latest.buildId} already attempted while running ${activeId}. Suppressing repeat reload to prevent loop.`
     );
@@ -139,10 +149,14 @@ export async function checkDevBuildUpdateOnce(
     notify(latest);
     return 'suppressed_loop';
   }
+  pendingRollbackBuildId = null;
 
   // Re-check busy state right before reloading in case playback or a job started during storage write.
   if (isBusyFn()) {
-    await writeLastAttemptedBuildId('');
+    const cleared = await writeLastAttemptedBuildId('');
+    if (!cleared) {
+      pendingRollbackBuildId = latest.buildId;
+    }
     notify(latest);
     return 'deferred_busy';
   }

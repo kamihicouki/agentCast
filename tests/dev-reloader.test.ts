@@ -152,4 +152,38 @@ describe('dev-reloader infinite-reload loop guard', () => {
     expect(reload).not.toHaveBeenCalled();
     expect(store[DEV_RELOADER_LAST_ATTEMPT_KEY]).toBeUndefined();
   });
+
+  it('retries marker rollback on the next check if remove failed after becoming busy', async () => {
+    const reload = vi.fn();
+    const notifyPending = vi.fn();
+    const diskMeta = makeMeta('0.9.0-4000');
+    let busy = false;
+
+    vi.mocked(chrome.storage.local.set).mockImplementationOnce(async (patch: Record<string, unknown>) => {
+      Object.assign(store, patch);
+      busy = true;
+    });
+    vi.mocked(chrome.storage.local.remove).mockRejectedValueOnce(new Error('temporary storage error'));
+
+    const deferred = await checkDevBuildUpdateOnce(() => busy, {
+      runningBuildId: '0.9.0-1000',
+      fetchMeta: async () => diskMeta,
+      reload,
+      notifyPending,
+    });
+    expect(deferred).toBe('deferred_busy');
+    expect(reload).not.toHaveBeenCalled();
+    expect(store[DEV_RELOADER_LAST_ATTEMPT_KEY]).toBe('0.9.0-4000');
+
+    // Storage recovers and worker is idle: rollback succeeds and the un-reloaded build reloads once
+    busy = false;
+    const reloaded = await checkDevBuildUpdateOnce(() => busy, {
+      runningBuildId: '0.9.0-1000',
+      fetchMeta: async () => diskMeta,
+      reload,
+      notifyPending,
+    });
+    expect(reloaded).toBe('reloaded');
+    expect(reload).toHaveBeenCalledTimes(1);
+  });
 });
