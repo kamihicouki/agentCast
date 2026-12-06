@@ -1,3 +1,4 @@
+import { RamsIconClose } from './RamsIcons';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { db } from '../../storage/db';
 import {
@@ -50,13 +51,13 @@ type DetailTarget =
 type TabCaptureScope = 'active' | 'all' | 'group';
 
 const SOURCE_ICONS: Record<SourceId, string> = {
-  youtube: '📺',
-  x: '𝕏',
-  note: '📝',
-  zenn: '📘',
-  yahoo_news: '📰',
-  google_news: '🌐',
-  generic: '🔗',
+  youtube: 'yt',
+  x: 'x',
+  note: 'note',
+  zenn: 'zenn',
+  yahoo_news: 'yahoo',
+  google_news: 'news',
+  generic: 'web',
 };
 
 const EMPTY_SITE_DRAFT: Omit<CustomSiteConfig, 'id'> = {
@@ -76,12 +77,12 @@ const COLLECTION_SOURCE_PRESETS: Array<{
   url: string;
   scrollSteps: number;
 }> = [
-  { label: '𝕏 ブックマーク', name: 'X ブックマーク', url: 'https://x.com/i/bookmarks', scrollSteps: 2 },
-  { label: '📺 YouTube 後で見る', name: 'YouTube 後で見る', url: 'https://www.youtube.com/playlist?list=WL', scrollSteps: 1 },
-  { label: '👍 YouTube 高く評価', name: 'YouTube 高く評価', url: 'https://www.youtube.com/playlist?list=LL', scrollSteps: 1 },
-  { label: '📝 Note スキした記事', name: 'Note スキした記事', url: 'https://note.com/likes', scrollSteps: 1 },
-  { label: '📘 Zenn ブックマーク', name: 'Zenn ブックマーク', url: 'https://zenn.dev/dashboard/bookmarks', scrollSteps: 1 },
-  { label: '🌐 Google News 保存済み', name: 'Google News 保存済み', url: 'https://news.google.com/my/library', scrollSteps: 1 },
+  { label: 'x ブックマーク', name: 'X ブックマーク', url: 'https://x.com/i/bookmarks', scrollSteps: 2 },
+  { label: 'youtube 後で見る', name: 'YouTube 後で見る', url: 'https://www.youtube.com/playlist?list=WL', scrollSteps: 1 },
+  { label: 'youtube 高く評価', name: 'YouTube 高く評価', url: 'https://www.youtube.com/playlist?list=LL', scrollSteps: 1 },
+  { label: 'note スキした記事', name: 'Note スキした記事', url: 'https://note.com/likes', scrollSteps: 1 },
+  { label: 'zenn ブックマーク', name: 'Zenn ブックマーク', url: 'https://zenn.dev/dashboard/bookmarks', scrollSteps: 1 },
+  { label: 'google news 保存済み', name: 'Google News 保存済み', url: 'https://news.google.com/my/library', scrollSteps: 1 },
 ];
 
 export function PatrolPanel({
@@ -186,7 +187,7 @@ export function PatrolPanel({
         void reloadRadar();
       } else if (msg?.type === 'RADAR_CHECK_DONE') {
         showToast(
-          `動向チェック完了: 🟢動きあり ${msg.active} ／ ⚪動きなし ${msg.quiet}`
+          `動向チェック完了: 動きあり ${msg.active} / 動きなし ${msg.quiet}`
         );
       } else if (msg?.type === 'VIDEO_DIGEST_PROGRESS' && typeof msg.videoId === 'string') {
         setDigestProgress((p) => ({ ...p, [msg.videoId as string]: String(msg.message || '') }));
@@ -414,12 +415,12 @@ export function PatrolPanel({
               onClick={() => handleSummarize(item.url)}
             >
               {progress
-                ? `⏳ ${progress}`
+                ? progress
                 : digest
                   ? expandedDigest[vid]
                     ? '要約を閉じる'
                     : '要約を見る'
-                  : '🧠 要約して判断'}
+                  : '要約して判断'}
             </button>
           </div>
         )}
@@ -452,7 +453,7 @@ export function PatrolPanel({
             >
               ← ソース一覧に戻る
             </button>
-            <span className="pill-badge">🔗 カスタム設定</span>
+            <span className="pill-badge">カスタム設定</span>
           </div>
 
           <div className="n-primary-card">
@@ -474,7 +475,7 @@ export function PatrolPanel({
                   )
                 }
               >
-                ▶ このソースを今すぐ巡回
+                このソースを今すぐ巡回
               </button>
               <button
                 type="button"
@@ -487,7 +488,7 @@ export function PatrolPanel({
                   )
                 }
               >
-                🎙 これだけで番組化
+                これだけで番組化
               </button>
             </div>
           </div>
@@ -601,7 +602,7 @@ export function PatrolPanel({
             ← ソース一覧に戻る
           </button>
           <span className="pill-badge">
-            {SOURCE_ICONS[srcId]} {meta.shortLabel} 詳細
+            {SOURCE_ICONS[srcId]} · {meta.shortLabel} 詳細
           </span>
         </div>
 
@@ -639,7 +640,7 @@ export function PatrolPanel({
                   disabled={isJobRunning}
                   onClick={() => void send({ type: 'RADAR_IMPORT_YOUTUBE_SUBS' })}
                 >
-                  📺 登録chを取り込む
+                  登録chを取り込む
                 </button>
               </div>
               <button
@@ -648,10 +649,10 @@ export function PatrolPanel({
                 style={{ width: '100%', marginTop: 6 }}
                 onClick={() => void handleSummarizeActiveVideo()}
               >
-                ▶ 今開いている YouTube 動画を要約して判断
+                今開いている YouTube 動画を要約して判断
               </button>
               {focusVideoId && digestProgress[focusVideoId] && (
-                <p className="radar-progress">⏳ {digestProgress[focusVideoId]}</p>
+                <p className="radar-progress">{digestProgress[focusVideoId]}</p>
               )}
               {focusDigest && !digestProgress[focusVideoId!] && (
                 <div className="focus-digest">
@@ -696,7 +697,7 @@ export function PatrolPanel({
                   disabled={isJobRunning}
                   onClick={() => void send({ type: 'RADAR_IMPORT_X_FOLLOWING' })}
                 >
-                  𝕏 フォローを取り込む
+                  フォローを取り込む
                 </button>
               </div>
             </>
@@ -715,7 +716,7 @@ export function PatrolPanel({
                 )
               }
             >
-              ▶ {meta.shortLabel} を今すぐ単体巡回
+              {meta.shortLabel} を今すぐ単体巡回
             </button>
           )}
         </div>
@@ -781,8 +782,8 @@ export function PatrolPanel({
                   {f === 'all'
                     ? `すべて (${platformTargets.length})`
                     : f === 'active'
-                      ? `🟢 動きあり (${platform === 'youtube' ? ytActiveCount : xActiveCount})`
-                      : `⚪ 動きなし`}
+                      ? `動きあり (${platform === 'youtube' ? ytActiveCount : xActiveCount})`
+                      : '動きなし'}
                 </button>
               ))}
             </div>
@@ -815,23 +816,25 @@ export function PatrolPanel({
                         <button
                           type="button"
                           className="btn-ghost"
+                          aria-label={`${t.name} を監視対象から削除`}
+                          title="監視対象から削除"
                           onClick={() => {
                             void db.watchTargets.delete(t.id);
                             setTargets((prev) => prev.filter((p) => p.id !== t.id));
                           }}
                         >
-                          ✕
+                          <RamsIconClose />
                         </button>
                       </div>
                       <p className="radar-target-status">
                         {!t.enabled
                           ? '監視OFF'
                           : t.status === 'active'
-                            ? `🟢 新着 ${t.newCount} 件（${formatRelativeJa(t.lastActivityAt)}）`
+                            ? `新着 ${t.newCount} 件（${formatRelativeJa(t.lastActivityAt)}）`
                             : t.status === 'quiet'
-                              ? `⚪ 動きなし（最終: ${formatRelativeJa(t.lastActivityAt)}）`
+                              ? `動きなし（最終: ${formatRelativeJa(t.lastActivityAt)}）`
                               : t.status === 'error'
-                                ? `⚠ ${t.statusMessage || '確認失敗'}`
+                                ? `要確認: ${t.statusMessage || '確認失敗'}`
                                 : '未チェック'}
                       </p>
                       {t.enabled && t.latestItems.length > 0 && (
@@ -855,7 +858,7 @@ export function PatrolPanel({
                 void send({ type: 'RADAR_GENERATE_EPISODE', checkFirst: !lastRadarAt })
               }
             >
-              🎙 動向サマリー＋新着を番組化
+              動向サマリー＋新着を番組化
             </button>
           </div>
         )}

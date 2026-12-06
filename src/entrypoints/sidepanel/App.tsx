@@ -1,3 +1,4 @@
+import { RamsIconClose, RamsIconPause, RamsIconPlay } from './RamsIcons';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   db,
@@ -1190,7 +1191,7 @@ function AgentCastStudio({ onRevokeConsent }: { onRevokeConsent?: () => Promise<
                 onClick={() => setErrorBanner('')}
                 aria-label="エラー表示を閉じる"
               >
-                ✕
+                <RamsIconClose />
               </button>
             </div>
           )}
@@ -1375,7 +1376,7 @@ function AgentCastStudio({ onRevokeConsent }: { onRevokeConsent?: () => Promise<
             onClick={() => void handlePlayPause()}
             aria-label={playback.isPlaying ? '一時停止' : '再生'}
           >
-            {playback.isPlaying ? '⏸' : '▶'}
+            {playback.isPlaying ? <RamsIconPause /> : <RamsIconPlay />}
           </button>
         </footer>
       )}

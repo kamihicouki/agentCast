@@ -1,3 +1,4 @@
+import { RamsIconClose, RamsIconNext, RamsIconPlay, RamsIconPrev } from './RamsIcons';
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   GEMINI_TTS_MODELS,
@@ -415,7 +416,7 @@ export function PlayerPanel({
               title="前のチャプター"
               aria-label="前のチャプター"
             >
-              ⏮
+              <RamsIconPrev />
             </button>
             <button
               id="btn-play-toggle"
@@ -436,7 +437,7 @@ export function PlayerPanel({
               title="次のチャプター"
               aria-label="次のチャプター"
             >
-              ⏭
+              <RamsIconNext />
             </button>
             <button
               type="button"
@@ -609,7 +610,7 @@ export function PlayerPanel({
                   className="btn-ghost"
                   style={{ padding: '2px 8px', textDecoration: 'none' }}
                 >
-                  ✅ YouTube 公開済み ↗
+                  YouTube 公開済み ↗
                 </a>
               )}
               {displayedEpisode.publishedXUrl && (
@@ -620,7 +621,7 @@ export function PlayerPanel({
                   className="btn-ghost"
                   style={{ padding: '2px 8px', textDecoration: 'none' }}
                 >
-                  ✅ X 投稿済み ↗
+                  X 投稿済み ↗
                 </a>
               )}
             </div>
@@ -641,7 +642,7 @@ export function PlayerPanel({
                   onClick={() => setShowResynth(false)}
                   aria-label="再合成パネルを閉じる"
                 >
-                  ✕
+                  <RamsIconClose />
                 </button>
               </div>
 
@@ -926,7 +927,7 @@ export function PlayerPanel({
                             <span className="eq-bar" />
                           </div>
                         ) : (
-                          <span>▶</span>
+                          <RamsIconPlay />
                         )}
                       </button>
 
@@ -960,7 +961,7 @@ export function PlayerPanel({
                         title="この番組を削除"
                         aria-label={`${ep.title} を削除`}
                       >
-                        ✕
+                        <RamsIconClose />
                       </button>
                     </article>
                   );
