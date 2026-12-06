@@ -1,7 +1,22 @@
 import { ArrayBufferTarget, Muxer } from 'mp4-muxer';
 import { db } from '../storage/db';
+import {
+  buildRamsThumbnailSvg,
+  drawRamsThumbnailCanvas,
+  extractThumbnailCopy,
+  RAMS_THUMBNAIL_TOKENS,
+  renderEpisodeThumbnailPng,
+} from './rams-thumbnail';
 import type { PodcastEpisode, PublishSettings, XPostMediaMode } from './types';
 import { mergeAudioBlobs } from './wav-utils';
+
+export {
+  buildRamsThumbnailSvg,
+  drawRamsThumbnailCanvas,
+  extractThumbnailCopy,
+  RAMS_THUMBNAIL_TOKENS,
+  renderEpisodeThumbnailPng,
+};
 
 export function extractYouTubeChannelId(input: string): string | null {
   const trimmed = (input || '').trim();
@@ -308,134 +323,8 @@ export async function readBlobChunkAsBase64(
   };
 }
 
-function wrapCanvasText(
-  ctx: CanvasRenderingContext2D,
-  text: string,
-  maxWidth: number,
-  maxLines: number
-): string[] {
-  const lines: string[] = [];
-  let current = '';
-  for (const ch of Array.from(text)) {
-    const test = current + ch;
-    if (ctx.measureText(test).width > maxWidth && current.length > 0) {
-      lines.push(current);
-      current = ch;
-      if (lines.length >= maxLines) break;
-    } else {
-      current = test;
-    }
-  }
-  if (current && lines.length < maxLines) {
-    lines.push(current);
-  } else if (current && lines.length === maxLines) {
-    lines[maxLines - 1] = `${lines[maxLines - 1].slice(0, -1)}…`;
-  }
-  return lines;
-}
-
 function drawStudioCoverCanvas(episode: PodcastEpisode): HTMLCanvasElement {
-  const width = 1280;
-  const height = 720;
-  const canvas = document.createElement('canvas');
-  canvas.width = width;
-  canvas.height = height;
-  const ctx = canvas.getContext('2d')!;
-
-  // Background warm dark charcoal gradient
-  const bgGrad = ctx.createLinearGradient(0, 0, width, height);
-  bgGrad.addColorStop(0, '#16181d');
-  bgGrad.addColorStop(1, '#0e1014');
-  ctx.fillStyle = bgGrad;
-  ctx.fillRect(0, 0, width, height);
-
-  // Subtle warm broadcast glow at top-left
-  const glow = ctx.createRadialGradient(220, 120, 20, 220, 120, 520);
-  glow.addColorStop(0, 'rgba(229, 107, 67, 0.24)');
-  glow.addColorStop(1, 'rgba(229, 107, 67, 0)');
-  ctx.fillStyle = glow;
-  ctx.fillRect(0, 0, width, height);
-
-  // Editorial frame border
-  ctx.strokeStyle = 'rgba(244, 239, 230, 0.14)';
-  ctx.lineWidth = 2;
-  ctx.strokeRect(36, 36, width - 72, height - 72);
-
-  // Studio brand badge
-  ctx.fillStyle = '#e56b43';
-  ctx.beginPath();
-  ctx.arc(88, 96, 11, 0, Math.PI * 2);
-  ctx.fill();
-
-  ctx.fillStyle = '#f4efe6';
-  ctx.font = '700 28px -apple-system, BlinkMacSystemFont, "Hiragino Sans", sans-serif';
-  ctx.fillText('agentCast', 112, 106);
-
-  ctx.fillStyle = '#c4bdb1';
-  ctx.font = '500 20px ui-monospace, SFMono-Regular, Menlo, monospace';
-  const dateLabel = formatDateYmdHm(episode.createdAt);
-  ctx.fillText(dateLabel, width - 310, 104);
-
-  // Episode title
-  ctx.fillStyle = '#f4efe6';
-  ctx.font = '700 46px -apple-system, BlinkMacSystemFont, "Hiragino Sans", sans-serif';
-  const titleLines = wrapCanvasText(ctx, episode.title, width - 160, 2);
-  let y = 190;
-  for (const line of titleLines) {
-    ctx.fillText(line, 80, y);
-    y += 60;
-  }
-
-  // Analytical subtitle
-  if (episode.subtitle) {
-    ctx.fillStyle = '#d4cdc0';
-    ctx.font = '400 24px -apple-system, BlinkMacSystemFont, "Hiragino Sans", sans-serif';
-    const subLines = wrapCanvasText(ctx, episode.subtitle, width - 160, 2);
-    y += 10;
-    for (const line of subLines) {
-      ctx.fillText(line, 80, y);
-      y += 36;
-    }
-  }
-
-  // Divider
-  y = Math.max(y + 18, 340);
-  ctx.strokeStyle = 'rgba(229, 107, 67, 0.45)';
-  ctx.lineWidth = 2;
-  ctx.beginPath();
-  ctx.moveTo(80, y);
-  ctx.lineTo(width - 80, y);
-  ctx.stroke();
-
-  // Chapter list with timestamps
-  y += 42;
-  ctx.font = '600 20px ui-monospace, SFMono-Regular, Menlo, monospace';
-  ctx.fillStyle = '#e5a44d';
-  ctx.fillText('CHAPTERS', 80, y);
-  y += 36;
-
-  let offsetSec = 0;
-  for (const ch of episode.chapters.slice(0, 6)) {
-    const ts = formatYtTimestamp(offsetSec);
-    ctx.fillStyle = '#e56b43';
-    ctx.font = '600 22px ui-monospace, SFMono-Regular, Menlo, monospace';
-    ctx.fillText(ts, 80, y);
-
-    ctx.fillStyle = '#f4efe6';
-    ctx.font = '500 23px -apple-system, BlinkMacSystemFont, "Hiragino Sans", sans-serif';
-    const chLabel = ch.title.length > 42 ? `${ch.title.slice(0, 41)}…` : ch.title;
-    ctx.fillText(chLabel, 175, y);
-
-    offsetSec += Math.max(1, Math.round(ch.durationSec || 15)) + 0.6;
-    y += 40;
-  }
-
-  // Footer
-  ctx.fillStyle = '#8b857b';
-  ctx.font = '500 18px -apple-system, BlinkMacSystemFont, "Hiragino Sans", sans-serif';
-  ctx.fillText('Personal AI Podcast · Generated with agentCast', 80, height - 64);
-
-  return canvas;
+  return drawRamsThumbnailCanvas(episode);
 }
 
 /**

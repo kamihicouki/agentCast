@@ -39,8 +39,14 @@ import {
 } from '../../shared/export-utils';
 import {
   buildYouTubeStudioUploadUrl,
+  renderEpisodeThumbnailPng,
   renderEpisodeToMp4,
 } from '../../shared/publish-utils';
+import {
+  downloadAgentCastBackup,
+  importAgentCastBackup,
+  parseAgentCastBackupJson,
+} from '../../shared/backup-utils';
 import { SettingsPanel } from './SettingsPanel';
 import { PatrolPanel } from './PatrolPanel';
 import { QueuePanel } from './QueuePanel';
@@ -200,6 +206,8 @@ function AgentCastStudio({ onRevokeConsent }: { onRevokeConsent?: () => Promise<
     ok: boolean;
     text: string;
   } | null>(null);
+  const [isBackupBusy, setIsBackupBusy] = useState<boolean>(false);
+  const [backupStatus, setBackupStatus] = useState<{ ok: boolean; text: string } | null>(null);
   const [publishStatus, setPublishStatus] = useState<PublishPipelineStatus | null>(null);
 
   const activeTurnRef = useRef<HTMLDivElement | null>(null);
@@ -588,6 +596,26 @@ function AgentCastStudio({ onRevokeConsent }: { onRevokeConsent?: () => Promise<
     }
   };
 
+  const handleDownloadThumbnail = async () => {
+    if (!displayedEpisode || isExporting) return;
+    setErrorBanner('');
+    setIsExporting(true);
+    try {
+      const { blob, fileName } = await renderEpisodeThumbnailPng(displayedEpisode);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = fileName;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+      showToast(`サムネイルを保存しました (${fileName})`);
+    } catch (err) {
+      setErrorBanner(`サムネイル生成エラー: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setIsExporting(false);
+    }
+  };
+
   const handleAutoPublish = async (platforms: ('youtube' | 'x')[]) => {
     if (!displayedEpisode || isExporting || publishStatus?.running) return;
     setErrorBanner('');
@@ -794,6 +822,105 @@ function AgentCastStudio({ onRevokeConsent }: { onRevokeConsent?: () => Promise<
       setErrorBanner(errMsg);
     } finally {
       setIsOrganizingGeminiNotebook(false);
+    }
+  };
+
+  const handleExportBackup = async (opts: { includeAudio: boolean; includeApiKeys: boolean }) => {
+    setErrorBanner('');
+    setIsBackupBusy(true);
+    setBackupStatus(null);
+    try {
+      const { fileName, summary } = await downloadAgentCastBackup(opts);
+      const text = `エクスポート完了 (${fileName}): 番組 ${summary.episodes}件・音声 ${summary.chapterAudio}件・素材 ${summary.feedItems}件・レーダー ${summary.watchTargets}件`;
+      setBackupStatus({ ok: true, text });
+      showToast('バックアップを書き出しました');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setBackupStatus({ ok: false, text: `エクスポート失敗: ${msg}` });
+      setErrorBanner(msg);
+    } finally {
+      setIsBackupBusy(false);
+    }
+  };
+
+  const handleImportBackup = async (file: File) => {
+    setErrorBanner('');
+    setIsBackupBusy(true);
+    setBackupStatus(null);
+    let committedRecords = false;
+    try {
+      const text = await file.text();
+      const parsed = parseAgentCastBackupJson(text);
+      const summary = await importAgentCastBackup(parsed, { mode: 'merge' });
+      committedRecords = true;
+
+      let scheduleDisabledDueToPermissions = false;
+      if (summary.settingsRestored) {
+        const savedSettings = await getSettings();
+        const runtimePatch: Partial<ExtensionSettings> = {};
+        if (savedSettings.autoScheduleEnabled) {
+          if (!(await ensureHostPermissionsForUrls(patrolPermissionUrls(savedSettings)))) {
+            runtimePatch.autoScheduleEnabled = false;
+            scheduleDisabledDueToPermissions = true;
+          } else if (typeof parsed.settings.autoScheduleEnabled === 'boolean') {
+            runtimePatch.autoScheduleEnabled = true;
+          }
+        } else if (typeof parsed.settings.autoScheduleEnabled === 'boolean') {
+          runtimePatch.autoScheduleEnabled = false;
+        }
+        if (typeof parsed.settings.autoScheduleTime === 'string') {
+          runtimePatch.autoScheduleTime = parsed.settings.autoScheduleTime;
+        }
+        if (
+          parsed.settings.sidePanelScope === 'window' ||
+          parsed.settings.sidePanelScope === 'tab'
+        ) {
+          runtimePatch.sidePanelScope = parsed.settings.sidePanelScope;
+        }
+        const res = await chrome.runtime.sendMessage({
+          type: 'UPDATE_SETTINGS',
+          settings: runtimePatch,
+        } satisfies RuntimeRequest);
+        if (!res?.ok) {
+          throw new Error(res?.error || '復元した設定のバックグラウンド反映に失敗しました。');
+        }
+      }
+
+      await refreshData();
+
+      if (summary.settingsError) {
+        const partialMsg = `一部完了: 番組 ${summary.episodes}件・音声 ${summary.chapterAudio}件・素材 ${summary.feedItems}件・レーダー ${summary.watchTargets}件は復元しましたが、設定の保存に失敗しました (${summary.settingsError})`;
+        setBackupStatus({ ok: false, text: partialMsg });
+        setErrorBanner(partialMsg);
+        return;
+      }
+
+      const permNote = scheduleDisabledDueToPermissions
+        ? '（※巡回先サイトの権限が未許可のため自動巡回は OFF で復元しました。設定タブから再度 ON にできます）'
+        : '';
+      const statusText = `インポート完了: 番組 ${summary.episodes}件・音声 ${summary.chapterAudio}件・素材 ${summary.feedItems}件・レーダー ${summary.watchTargets}件${summary.settingsRestored ? '・設定' : ''}を復元しました${permNote}`;
+      setBackupStatus({ ok: !scheduleDisabledDueToPermissions, text: statusText });
+      if (scheduleDisabledDueToPermissions) {
+        setErrorBanner('定時巡回に必要なサイトへのアクセス権限がないため、自動巡回を OFF に変更して復元しました。');
+      }
+      showToast('バックアップを復元しました');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (committedRecords) {
+        try {
+          await refreshData();
+        } catch {
+          // Ignore secondary refresh error
+        }
+        const postMsg = `一部完了（データは保存済み・再反映エラー）: ${msg}`;
+        setBackupStatus({ ok: false, text: postMsg });
+        setErrorBanner(postMsg);
+      } else {
+        setBackupStatus({ ok: false, text: `インポート失敗: ${msg}` });
+        setErrorBanner(msg);
+      }
+    } finally {
+      setIsBackupBusy(false);
     }
   };
 
@@ -1107,6 +1234,7 @@ function AgentCastStudio({ onRevokeConsent }: { onRevokeConsent?: () => Promise<
             onPublishX={() => void handlePublishToX()}
             onPublishBoth={() => void handlePublishBoth()}
             onDownloadMp4={() => void handleDownloadMp4()}
+            onDownloadThumbnail={() => void handleDownloadThumbnail()}
             onCreateDemo={() => void handleCreateDemo()}
             onGoToPatrol={() => {
               setTab('sources');
@@ -1192,12 +1320,16 @@ function AgentCastStudio({ onRevokeConsent }: { onRevokeConsent?: () => Promise<
             openAiKeyVerifyStatus={openAiKeyVerifyStatus}
             isOrganizingGeminiNotebook={isOrganizingGeminiNotebook}
             geminiNotebookStatus={geminiNotebookStatus}
+            isBackupBusy={isBackupBusy}
+            backupStatus={backupStatus}
             onPatchSettings={handlePatchSettings}
             onStartGeminiKeySetup={handleStartGeminiKeySetup}
             onVerifyGeminiKey={handleVerifyGeminiKey}
             onStartOpenAiKeySetup={handleStartOpenAiKeySetup}
             onVerifyOpenAiKey={handleVerifyOpenAiKey}
             onOrganizeGeminiNotebook={handleOrganizeGeminiNotebook}
+            onExportBackup={handleExportBackup}
+            onImportBackup={handleImportBackup}
             onCreateDemo={handleCreateDemo}
             onGoToPatrol={() => {
               setTab('sources');

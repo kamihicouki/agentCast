@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useRef, useState } from 'react';
 import {
   APP_THEMES,
   GEMINI_TTS_MODELS,
@@ -29,12 +29,16 @@ interface SettingsPanelProps {
   openAiKeyVerifyStatus: { ok: boolean; text: string } | null;
   isOrganizingGeminiNotebook?: boolean;
   geminiNotebookStatus?: { ok: boolean; text: string } | null;
+  isBackupBusy?: boolean;
+  backupStatus?: { ok: boolean; text: string } | null;
   onPatchSettings: (patch: Partial<ExtensionSettings>) => Promise<void>;
   onStartGeminiKeySetup: () => Promise<void>;
   onVerifyGeminiKey: () => Promise<void>;
   onStartOpenAiKeySetup: () => Promise<void>;
   onVerifyOpenAiKey: () => Promise<void>;
   onOrganizeGeminiNotebook?: () => Promise<void>;
+  onExportBackup?: (opts: { includeAudio: boolean; includeApiKeys: boolean }) => Promise<void>;
+  onImportBackup?: (file: File) => Promise<void>;
   onCreateDemo: () => Promise<void>;
   onGoToPatrol: () => void;
   onRevokeConsent?: () => void;
@@ -51,15 +55,22 @@ export function SettingsPanel({
   openAiKeyVerifyStatus,
   isOrganizingGeminiNotebook,
   geminiNotebookStatus,
+  isBackupBusy,
+  backupStatus,
   onPatchSettings,
   onStartGeminiKeySetup,
   onVerifyGeminiKey,
   onStartOpenAiKeySetup,
   onVerifyOpenAiKey,
   onOrganizeGeminiNotebook,
+  onExportBackup,
+  onImportBackup,
   onCreateDemo,
   onRevokeConsent,
 }: SettingsPanelProps) {
+  const [includeAudio, setIncludeAudio] = useState(true);
+  const [includeApiKeys, setIncludeApiKeys] = useState(false);
+  const importInputRef = useRef<HTMLInputElement | null>(null);
   const isAiReady =
     settings.aiMode === 'web_chatgpt' ||
     settings.aiMode === 'web_gemini' ||
@@ -206,7 +217,7 @@ export function SettingsPanel({
             <a href={PRIVACY_POLICY_URL} target="_blank" rel="noreferrer">
               プライバシーポリシー
             </a>{' '}
-            <button type="button" className="btn-ghost" onClick={onRevokeConsent}>
+            <button type="button" className="btn-ghost" disabled={Boolean(isBackupBusy || isJobRunning)} onClick={onRevokeConsent}>
               データ取り扱いの同意を取り消す
             </button>
           </p>
@@ -755,6 +766,82 @@ export function SettingsPanel({
           </div>
         </div>
       </div>
+
+      {/* Data Migration: Export / Import */}
+      {(onExportBackup || onImportBackup) && (
+        <div className="n-card">
+          <div className="rams-zone-head">
+            <span>データ移行（エクスポート / インポート）</span>
+          </div>
+          <p className="field-hint" style={{ marginTop: 4 }}>
+            設定・番組台本・音声・巡回キュー・動向レーダーを json ファイルで書き出し／復元します。別フォルダや別ブランチへの移行に使えます。
+          </p>
+          <label className="toggle-row" htmlFor="backup-include-audio">
+            <span>音声データも含める</span>
+            <input
+              id="backup-include-audio"
+              type="checkbox"
+              checked={includeAudio}
+              onChange={(e) => setIncludeAudio(e.target.checked)}
+            />
+          </label>
+          <label className="toggle-row" htmlFor="backup-include-api-keys">
+            <span>api キーも含める（移行時のみ推奨）</span>
+            <input
+              id="backup-include-api-keys"
+              type="checkbox"
+              checked={includeApiKeys}
+              onChange={(e) => setIncludeApiKeys(e.target.checked)}
+            />
+          </label>
+          <div className="action-row-2" style={{ marginTop: 10 }}>
+            {onExportBackup && (
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={Boolean(isBackupBusy || isJobRunning)}
+                onClick={() => void onExportBackup({ includeAudio, includeApiKeys })}
+              >
+                {isBackupBusy ? '処理中…' : 'エクスポート (json)'}
+              </button>
+            )}
+            {onImportBackup && (
+              <>
+                <input
+                  ref={importInputRef}
+                  type="file"
+                  accept="application/json,.json"
+                  style={{ display: 'none' }}
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    e.target.value = '';
+                    if (file) void onImportBackup(file);
+                  }}
+                />
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  disabled={Boolean(isBackupBusy || isJobRunning)}
+                  onClick={() => importInputRef.current?.click()}
+                >
+                  {isBackupBusy ? '処理中…' : 'インポート (json)'}
+                </button>
+              </>
+            )}
+          </div>
+          {backupStatus && (
+            <p
+              className="field-hint"
+              style={{
+                marginTop: 8,
+                color: backupStatus.ok ? 'var(--signal-ok)' : 'var(--signal-danger)',
+              }}
+            >
+              {backupStatus.text}
+            </p>
+          )}
+        </div>
+      )}
 
       {/* Dev Build & Demo */}
       <div className="n-card">
