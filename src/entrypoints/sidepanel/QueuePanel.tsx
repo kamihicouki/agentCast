@@ -1,3 +1,4 @@
+import { RamsIconClose } from './RamsIcons';
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   SOURCE_META,
@@ -267,7 +268,7 @@ export function QueuePanel({
                         title="キューから削除"
                         aria-label={`${item.title} を削除`}
                       >
-                        ✕
+                        <RamsIconClose />
                       </button>
                     </div>
                     <h3 className="queue-title">
