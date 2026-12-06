@@ -16,82 +16,95 @@ const isPersonalMain = buildTarget === 'main';
 const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf8'));
 
 /**
- * Generate a crisp, zero-dependency PNG icon (warm studio charcoal rounded badge + amber broadcast wave).
+ * Generate a crisp, zero-dependency, 4x4 supersampled PNG icon adhering to `rams-braun-ui`:
+ * - Full-bleed matte warm charcoal (#221F1A) chassis with subtle 8% corner radius so the icon
+ *   reads at maximum visual size in the Chrome toolbar and chrome://extensions.
+ * - Bold warm off-white (#F2EFE9) broadcast arc & mast + single Braun signal-orange (#E8501E)
+ *   indicator core (zero gradients, zero shadows, flat mechanical geometry).
  */
 function createBroadcastIconPng(size) {
   const raw = Buffer.alloc(size * (size * 4 + 1));
-  const cx = (size - 1) / 2;
-  const cy = (size - 1) / 2;
-  const radius = size * 0.46;
-  const cornerRadius = size * 0.24;
+  const cx = size / 2;
+  const cy = size * 0.52;
+  const halfExtent = size / 2;
+  const cornerRadius = size * 0.08;
+
+  const dotR = size * 0.165;
+  const ringR = size * 0.355;
+  const ringHalfStroke = size * 0.052;
+  const stemHalfWidth = size * 0.052;
+  const stemTop = cy + dotR + size * 0.065;
+  const stemBottom = size * 0.875;
+
+  // Background #221F1A, ring/stem #F2EFE9, Braun orange core #E8501E
+  const BG = [0x22, 0x1f, 0x1a];
+  const FG = [0xf2, 0xef, 0xe9];
+  const ACCENT = [0xe8, 0x50, 0x1e];
+  const SUB = 4; // 4x4 supersampling (16 samples/px) for crisp curves at 16px..128px
 
   for (let y = 0; y < size; y++) {
     const rowStart = y * (size * 4 + 1);
     raw[rowStart] = 0; // PNG filter type 0 (None)
     for (let x = 0; x < size; x++) {
-      const px = rowStart + 1 + x * 4;
-      const dx = Math.abs(x - cx);
-      const dy = Math.abs(y - cy);
-      const qx = Math.max(dx - (radius - cornerRadius), 0);
-      const qy = Math.max(dy - (radius - cornerRadius), 0);
-      const distRounded = Math.hypot(qx, qy) - cornerRadius;
+      let rSum = 0;
+      let gSum = 0;
+      let bSum = 0;
+      let aSum = 0;
 
-      if (distRounded > 0.6) {
-        raw[px] = 0;
-        raw[px + 1] = 0;
-        raw[px + 2] = 0;
-        raw[px + 3] = 0;
-        continue;
+      for (let sy = 0; sy < SUB; sy++) {
+        const py = y + (sy + 0.5) / SUB;
+        for (let sx = 0; sx < SUB; sx++) {
+          const px = x + (sx + 0.5) / SUB;
+
+          // Full-bleed rounded square mask
+          const dx = Math.abs(px - halfExtent);
+          const dy = Math.abs(py - halfExtent);
+          const qx = Math.max(dx - (halfExtent - cornerRadius), 0);
+          const qy = Math.max(dy - (halfExtent - cornerRadius), 0);
+          if (Math.hypot(qx, qy) > cornerRadius) {
+            continue;
+          }
+
+          let col = BG;
+          const vx = px - cx;
+          const vy = py - cy;
+          const dist = Math.hypot(vx, vy);
+          const angle = Math.atan2(vy, vx); // -PI..PI (down is +PI/2)
+
+          // Broadcast upper 250-degree arc (leaves clean 110-degree bottom opening around +PI/2)
+          const inBroadcastArc = angle <= Math.PI * 0.19 || angle >= Math.PI * 0.81;
+
+          if (dist <= dotR) {
+            col = ACCENT;
+          } else if (inBroadcastArc && Math.abs(dist - ringR) <= ringHalfStroke) {
+            col = FG;
+          } else if (
+            Math.abs(vx) <= stemHalfWidth &&
+            py >= stemTop &&
+            py <= stemBottom
+          ) {
+            col = FG;
+          }
+
+          rSum += col[0];
+          gSum += col[1];
+          bSum += col[2];
+          aSum += 1;
+        }
       }
 
-      const edgeAlpha = distRounded > -0.6 ? Math.round((0.6 - distRounded) / 1.2 * 255) : 255;
-
-      // Base warm studio charcoal (#18191D)
-      let r = 24;
-      let g = 25;
-      let b = 29;
-
-      // Subtle inner sheen
-      const normY = y / size;
-      r += Math.round((1 - normY) * 10);
-      g += Math.round((1 - normY) * 10);
-      b += Math.round((1 - normY) * 12);
-
-      // Center mic dot + two concentric radio arcs in warm vermilion-amber (#E56B43 & #F3EFE6)
-      const distCenter = Math.hypot(x - cx, y - cy * 1.06);
-      const dotR = size * 0.11;
-      const arc1R = size * 0.24;
-      const arc2R = size * 0.36;
-      const stroke = Math.max(size * 0.055, 1.15);
-      const angle = Math.atan2(y - cy * 1.06, x - cx); // -PI..PI
-      const inUpperArc = angle < -0.35 && angle > -Math.PI + 0.35;
-
-      if (distCenter <= dotR) {
-        r = 229;
-        g = 107;
-        b = 67;
-      } else if (inUpperArc && Math.abs(distCenter - arc1R) <= stroke) {
-        r = 243;
-        g = 239;
-        b = 230;
-      } else if (inUpperArc && Math.abs(distCenter - arc2R) <= stroke * 0.9) {
-        r = 229;
-        g = 107;
-        b = 67;
-      } else if (
-        Math.abs(x - cx) <= stroke * 0.75 &&
-        y >= cy * 1.06 + dotR * 0.6 &&
-        y <= cy * 1.06 + size * 0.24
-      ) {
-        r = 243;
-        g = 239;
-        b = 230;
+      const outIdx = rowStart + 1 + x * 4;
+      if (aSum === 0) {
+        raw[outIdx] = 0;
+        raw[outIdx + 1] = 0;
+        raw[outIdx + 2] = 0;
+        raw[outIdx + 3] = 0;
+      } else {
+        raw[outIdx] = Math.round(rSum / aSum);
+        raw[outIdx + 1] = Math.round(gSum / aSum);
+        raw[outIdx + 2] = Math.round(bSum / aSum);
+        raw[outIdx + 3] = Math.round((aSum / (SUB * SUB)) * 255);
       }
-
-      raw[px] = Math.min(255, r);
-      raw[px + 1] = Math.min(255, g);
-      raw[px + 2] = Math.min(255, b);
-      raw[px + 3] = edgeAlpha;
     }
   }
 

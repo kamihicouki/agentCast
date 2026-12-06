@@ -1,3 +1,4 @@
+import { RamsIconClose } from './RamsIcons';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { db } from '../../storage/db';
 import {
@@ -150,7 +151,7 @@ export function RadarPanel({
         showToast(msg.message);
         void reload();
       } else if (msg?.type === 'RADAR_CHECK_DONE') {
-        showToast(`動向チェック完了: 🟢動きあり ${msg.active} ／ ⚪動きなし ${msg.quiet}${msg.errors ? ` ／ ⚠ ${msg.errors}` : ''}`);
+        showToast(`動向チェック完了: 動きあり ${msg.active} / 動きなし ${msg.quiet}${msg.errors ? ` / 要確認 ${msg.errors}` : ''}`);
       } else if (msg?.type === 'VIDEO_DIGEST_PROGRESS' && typeof msg.videoId === 'string') {
         setDigestProgress((p) => ({ ...p, [msg.videoId as string]: String(msg.message || '') }));
       } else if (msg?.type === 'VIDEO_DIGEST_UPDATED' && typeof msg.videoId === 'string') {
@@ -293,7 +294,7 @@ export function RadarPanel({
               disabled={Boolean(progress)}
               onClick={() => handleSummarize(item.url)}
             >
-              {progress ? `⏳ ${progress}` : digest ? (expandedDigest[vid] ? '要約を閉じる' : '要約を見る') : '🧠 要約して判断'}
+              {progress ? progress : digest ? (expandedDigest[vid] ? '要約を閉じる' : '要約を見る') : '要約して判断'}
             </button>
           </div>
         )}
@@ -311,12 +312,12 @@ export function RadarPanel({
       <div className="radar-summary">
         <div className="radar-counts">
           <button type="button" className={`count-chip is-active-chip ${filter === 'active' ? 'is-selected' : ''}`} onClick={() => setFilter(filter === 'active' ? 'all' : 'active')}>
-            🟢 動きあり <strong>{activeCount}</strong>
+            <span className="status-dot status-active" aria-hidden="true" /> 動きあり <strong>{activeCount}</strong>
           </button>
           <button type="button" className={`count-chip ${filter === 'quiet' ? 'is-selected' : ''}`} onClick={() => setFilter(filter === 'quiet' ? 'all' : 'quiet')}>
-            ⚪ 動きなし <strong>{quietCount}</strong>
+            <span className="status-dot" aria-hidden="true" /> 動きなし <strong>{quietCount}</strong>
           </button>
-          {errorCount > 0 && <span className="count-chip is-error-chip">⚠ {errorCount}</span>}
+          {errorCount > 0 && <span className="count-chip is-error-chip">要確認 {errorCount}</span>}
         </div>
         <p className="radar-lastrun">
           最終チェック: {lastRunAt ? `${formatRelativeJa(lastRunAt)}（${new Date(lastRunAt).toLocaleString('ja-JP')}）` : '未実行'}
@@ -339,7 +340,7 @@ export function RadarPanel({
             onClick={() => void send({ type: 'RADAR_GENERATE_EPISODE', checkFirst: !lastRunAt })}
             title="動きあり／なしのサマリーと新着を2人掛け合い番組にします"
           >
-            🎙 動向を番組化
+            動向を番組化
           </button>
         </div>
         <button
@@ -348,10 +349,10 @@ export function RadarPanel({
           className="btn-secondary radar-wide-btn"
           onClick={() => void handleSummarizeActiveTab()}
         >
-          ▶ 今開いている YouTube 動画を要約して「見る/見ない」判定
+          今開いている YouTube 動画を要約して判定
         </button>
         {focusVideoId && digestProgress[focusVideoId] && (
-          <p className="radar-progress">⏳ {digestProgress[focusVideoId]}</p>
+          <p className="radar-progress">{digestProgress[focusVideoId]}</p>
         )}
         {focusDigest && !digestProgress[focusVideoId!] && (
           <div className="focus-digest">
@@ -380,7 +381,7 @@ export function RadarPanel({
           disabled={isJobRunning}
           onClick={() => void send({ type: 'RADAR_IMPORT_YOUTUBE_SUBS' })}
         >
-          📺 YouTube 登録チャンネルを取り込む
+          youtube 登録チャンネルを取り込む
         </button>
         <button
           type="button"
@@ -388,7 +389,7 @@ export function RadarPanel({
           disabled={isJobRunning}
           onClick={() => void send({ type: 'RADAR_IMPORT_X_FOLLOWING' })}
         >
-          𝕏 X のフォローを取り込む
+          x のフォローを取り込む
         </button>
       </div>
 
@@ -478,18 +479,18 @@ export function RadarPanel({
                   <input type="checkbox" checked={t.enabled} onChange={(e) => void toggleTarget(t, e.target.checked)} />
                 </label>
                 <button type="button" className="btn-ghost" onClick={() => void deleteTarget(t)} aria-label={`${t.name} を削除`}>
-                  ✕
+                  <RamsIconClose />
                 </button>
               </div>
               <p className="radar-target-status">
                 {!t.enabled
                   ? '監視OFF'
                   : t.status === 'active'
-                    ? `🟢 新着 ${t.newCount} 件（${formatRelativeJa(t.lastActivityAt)}）`
+                    ? `新着 ${t.newCount} 件（${formatRelativeJa(t.lastActivityAt)}）`
                     : t.status === 'quiet'
-                      ? `⚪ 動きなし（最終投稿: ${formatRelativeJa(t.lastActivityAt)}）`
+                      ? `動きなし（最終投稿: ${formatRelativeJa(t.lastActivityAt)}）`
                       : t.status === 'error'
-                        ? `⚠ ${t.statusMessage || '確認できませんでした'}`
+                        ? `要確認: ${t.statusMessage || '確認できませんでした'}`
                         : '未チェック'}
                 {t.lastCheckedAt && <span className="radar-checked"> ・ 確認 {formatRelativeJa(t.lastCheckedAt)}</span>}
               </p>
