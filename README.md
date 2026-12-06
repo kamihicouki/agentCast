@@ -17,10 +17,13 @@ MacBook + Bluetoothイヤホンでの「ながら聴き」に最適化されて�
 以下の **どちらかの方法** で一度だけ Chrome に読み込ませてください。
 
 ### 方法A：Google ドライブ（デスクトップ版）経由で自動同期【コマンド操作不要】
-1. MacBook に Google ドライブ（デスクトップ版）が入っている場合、マイドライブ内の `repo/agentCast/dist/<ブランチ名>`（`main` ブランチなら `repo/agentCast/dist/main`）フォルダがローカルに自動同期されます。
+1. MacBook に Google ドライブ（デスクトップ版）が入っている場合、マイドライブ内の `repo/agentCast/dist/<同期フォルダ名>` がローカルに自動同期されます。
+   - `main` や英数字・ハイフンのみのブランチ（例: `feat-rams-ui`。ただし末尾が `-[0-9a-f]{8}` の8桁16進サフィックスに一致する名前を除く）はそのまま `repo/agentCast/dist/main` / `repo/agentCast/dist/feat-rams-ui` になります。
+   - スラッシュ（`/`）・非 ASCII 文字・末尾8桁16進サフィックスを含むブランチ（例: `feature/foo`）は、衝突防止の8桁ハッシュを付与した `repo/agentCast/dist/feature-foo-<8桁ハッシュ>` になります。Chrome で読み込む際はブランチ名から推測せず、同期実行時の完了ログ（`Target folder: ...`）に出力される最終フォルダ名を参照してください（`--branch <フォルダ名>` または `AGENTCAST_GDRIVE_TARGET_SUBFOLDER` で明示指定も可能です）。
+   - 親フォルダを変更する場合は `AGENTCAST_GDRIVE_DIST_FOLDER_ID` を使用してください（旧 `AGENTCAST_GDRIVE_FOLDER_ID` は廃止済みです）。
 2. Chrome で `chrome://extensions` を開き、右上の **「デベロッパー モード」を ON** にします。
-3. **「パッケージ化されていない拡張機能を読み込む」** をクリックし、同期された `repo/agentCast/dist/<ブランチ名>` フォルダを選択します。
-4. 以降、クラウド側で `pnpm sync:gdrive`（特定ブランチ指定時は `--branch <name>`）が実行されるたびに数秒でローカルへ同期され、Chrome 拡張機能が自動リロードされます。
+3. **「パッケージ化されていない拡張機能を読み込む」** をクリックし、手順1の規則に対応する `repo/agentCast/dist/<同期フォルダ名>`（通常運用は `repo/agentCast/dist/main`）を選択します。
+4. 以降、クラウド側で `pnpm sync:gdrive`（特定フォルダ指定時は `pnpm build && node scripts/sync-gdrive.mjs --branch <name>`）が実行されるたびに数秒でローカルへ同期され、Chrome 拡張機能が自動リロードされます。
 
 ### 方法B：GitHub クローン + ローカル監視スクリプト（またはローカル開発）
 ```bash

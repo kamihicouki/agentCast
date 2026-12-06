@@ -847,18 +847,78 @@ function AgentCastStudio({ onRevokeConsent }: { onRevokeConsent?: () => Promise<
     setErrorBanner('');
     setIsBackupBusy(true);
     setBackupStatus(null);
+    let committedRecords = false;
     try {
       const text = await file.text();
       const parsed = parseAgentCastBackupJson(text);
       const summary = await importAgentCastBackup(parsed, { mode: 'merge' });
+      committedRecords = true;
+
+      let scheduleDisabledDueToPermissions = false;
+      if (summary.settingsRestored) {
+        const savedSettings = await getSettings();
+        const runtimePatch: Partial<ExtensionSettings> = {};
+        if (savedSettings.autoScheduleEnabled) {
+          if (!(await ensureHostPermissionsForUrls(patrolPermissionUrls(savedSettings)))) {
+            runtimePatch.autoScheduleEnabled = false;
+            scheduleDisabledDueToPermissions = true;
+          } else if (typeof parsed.settings.autoScheduleEnabled === 'boolean') {
+            runtimePatch.autoScheduleEnabled = true;
+          }
+        } else if (typeof parsed.settings.autoScheduleEnabled === 'boolean') {
+          runtimePatch.autoScheduleEnabled = false;
+        }
+        if (typeof parsed.settings.autoScheduleTime === 'string') {
+          runtimePatch.autoScheduleTime = parsed.settings.autoScheduleTime;
+        }
+        if (
+          parsed.settings.sidePanelScope === 'window' ||
+          parsed.settings.sidePanelScope === 'tab'
+        ) {
+          runtimePatch.sidePanelScope = parsed.settings.sidePanelScope;
+        }
+        const res = await chrome.runtime.sendMessage({
+          type: 'UPDATE_SETTINGS',
+          settings: runtimePatch,
+        } satisfies RuntimeRequest);
+        if (!res?.ok) {
+          throw new Error(res?.error || '復元した設定のバックグラウンド反映に失敗しました。');
+        }
+      }
+
       await refreshData();
-      const statusText = `インポート完了: 番組 ${summary.episodes}件・音声 ${summary.chapterAudio}件・素材 ${summary.feedItems}件・レーダー ${summary.watchTargets}件${summary.settingsRestored ? '・設定' : ''}を復元しました`;
-      setBackupStatus({ ok: true, text: statusText });
+
+      if (summary.settingsError) {
+        const partialMsg = `一部完了: 番組 ${summary.episodes}件・音声 ${summary.chapterAudio}件・素材 ${summary.feedItems}件・レーダー ${summary.watchTargets}件は復元しましたが、設定の保存に失敗しました (${summary.settingsError})`;
+        setBackupStatus({ ok: false, text: partialMsg });
+        setErrorBanner(partialMsg);
+        return;
+      }
+
+      const permNote = scheduleDisabledDueToPermissions
+        ? '（※巡回先サイトの権限が未許可のため自動巡回は OFF で復元しました。設定タブから再度 ON にできます）'
+        : '';
+      const statusText = `インポート完了: 番組 ${summary.episodes}件・音声 ${summary.chapterAudio}件・素材 ${summary.feedItems}件・レーダー ${summary.watchTargets}件${summary.settingsRestored ? '・設定' : ''}を復元しました${permNote}`;
+      setBackupStatus({ ok: !scheduleDisabledDueToPermissions, text: statusText });
+      if (scheduleDisabledDueToPermissions) {
+        setErrorBanner('定時巡回に必要なサイトへのアクセス権限がないため、自動巡回を OFF に変更して復元しました。');
+      }
       showToast('バックアップを復元しました');
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      setBackupStatus({ ok: false, text: `インポート失敗: ${msg}` });
-      setErrorBanner(msg);
+      if (committedRecords) {
+        try {
+          await refreshData();
+        } catch {
+          // Ignore secondary refresh error
+        }
+        const postMsg = `一部完了（データは保存済み・再反映エラー）: ${msg}`;
+        setBackupStatus({ ok: false, text: postMsg });
+        setErrorBanner(postMsg);
+      } else {
+        setBackupStatus({ ok: false, text: `インポート失敗: ${msg}` });
+        setErrorBanner(msg);
+      }
     } finally {
       setIsBackupBusy(false);
     }
