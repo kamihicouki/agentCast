@@ -19,6 +19,7 @@ export function injectYouTubePublishHelper(): void {
     description: string;
     visibility?: 'unlisted' | 'private' | 'public';
     channelName?: string;
+    podcastPlaylistName?: string;
     autoSubmit?: boolean;
     fileName?: string;
     mimeType?: string;
@@ -201,6 +202,170 @@ export function injectYouTubePublishHelper(): void {
     } else {
       el.click();
     }
+  }
+
+  function normalizePlaylistLabel(str: string): string {
+    return (str || '').normalize('NFKC').replace(/\s+/g, ' ').trim().toLowerCase();
+  }
+
+  function extractPlaylistIdFromText(str: string): string | null {
+    const match = /\b(PL[0-9A-Za-z_-]{10,})\b/.exec(str || '');
+    return match?.[1] || null;
+  }
+
+  function isPlaylistItemChecked(item: Element): boolean {
+    if (item.getAttribute('aria-checked') === 'true' || item.hasAttribute('checked')) {
+      return true;
+    }
+    const innerCheckbox =
+      item.shadowRoot?.querySelector('[role="checkbox"], input[type="checkbox"]') ||
+      item.querySelector('[role="checkbox"], input[type="checkbox"]');
+    if (innerCheckbox instanceof HTMLInputElement) {
+      return innerCheckbox.checked;
+    }
+    if (innerCheckbox) {
+      return (
+        innerCheckbox.getAttribute('aria-checked') === 'true' ||
+        innerCheckbox.hasAttribute('checked')
+      );
+    }
+    return false;
+  }
+
+  function clickPlaylistItem(item: HTMLElement): void {
+    const target =
+      (item.shadowRoot?.querySelector('#checkbox, [role="checkbox"], input[type="checkbox"], label') as HTMLElement | null) ||
+      (item.querySelector('#checkbox, [role="checkbox"], input[type="checkbox"], label') as HTMLElement | null) ||
+      item;
+    target.click();
+  }
+
+  async function selectPodcastPlaylist(
+    targetQuery: string
+  ): Promise<{ selected: boolean; reason?: string }> {
+    const normalizedQuery = normalizePlaylistLabel(targetQuery);
+    const targetPlaylistId = extractPlaylistIdFromText(targetQuery);
+    if (!normalizedQuery) {
+      return { selected: false, reason: 'ポッドキャスト名が指定されていません。' };
+    }
+
+    const playlistSection = queryAllDeep(document, 'ytcp-video-metadata-playlists').find(
+      (el) => !isInsideAssistant(el) && isElementVisible(el)
+    );
+    if (!playlistSection) {
+      return { selected: false, reason: '再生リスト選択欄が見つかりませんでした。' };
+    }
+    if (typeof (playlistSection as HTMLElement).scrollIntoView === 'function') {
+      (playlistSection as HTMLElement).scrollIntoView({ block: 'center' });
+    }
+
+    const triggerCandidates = queryAllDeep(
+      playlistSection,
+      'ytcp-text-dropdown-trigger, #trigger, .dropdown-trigger, [role="button"], button'
+    ) as HTMLElement[];
+    const trigger = triggerCandidates.find((el) => isElementVisible(el) && !isButtonDisabled(el));
+    if (!trigger) {
+      return { selected: false, reason: '再生リストのドロップダウンボタンが見つかりませんでした。' };
+    }
+
+    clickDeepButton(trigger);
+
+    // 再生リスト選択ダイアログの描画を最大 6 秒待機
+    let dialogRoot: Element | null = null;
+    const openDeadline = Date.now() + 6000;
+    while (Date.now() < openDeadline) {
+      const dialogs = queryAllDeep(
+        document,
+        'ytcp-playlist-dialog, ytcp-checkbox-group, tp-yt-paper-dialog'
+      ).filter((d) => !isInsideAssistant(d) && isElementVisible(d));
+      dialogRoot =
+        dialogs.find(
+          (d) =>
+            queryAllDeep(
+              d,
+              'ytcp-checkbox-lit, tp-yt-paper-checkbox, [role="checkbox"], li, label'
+            ).length > 0
+        ) || null;
+      if (dialogRoot) break;
+      await sleep(200);
+    }
+
+    if (!dialogRoot) {
+      return { selected: false, reason: '再生リスト選択ダイアログが開きませんでした。' };
+    }
+
+    const items = queryAllDeep(
+      dialogRoot,
+      'ytcp-checkbox-lit, tp-yt-paper-checkbox, [role="checkbox"], li, label'
+    ).filter((el) => !isInsideAssistant(el) && isElementVisible(el));
+
+    let matchedItem: Element | undefined;
+    // 1. PL... ID による一致を最優先
+    if (targetPlaylistId) {
+      matchedItem = items.find((item) => {
+        const attrId =
+          item.getAttribute('data-playlist-id') ||
+          item.getAttribute('playlist-id') ||
+          item.getAttribute('id') ||
+          '';
+        const linkHref =
+          item.querySelector<HTMLAnchorElement>('a[href]')?.getAttribute('href') || '';
+        const combined = `${attrId} ${linkHref} ${normalizeButtonText(item)}`;
+        return combined.includes(targetPlaylistId);
+      });
+    }
+
+    // 2. タイトルの完全一致
+    if (!matchedItem) {
+      matchedItem = items.find(
+        (item) => normalizePlaylistLabel(normalizeButtonText(item)) === normalizedQuery
+      );
+    }
+
+    // 3. タイトルの部分一致
+    if (!matchedItem) {
+      matchedItem = items.find((item) => {
+        const label = normalizePlaylistLabel(normalizeButtonText(item));
+        return Boolean(label && (label.includes(normalizedQuery) || normalizedQuery.includes(label)));
+      });
+    }
+
+    async function closePlaylistDialog(dialog: Element): Promise<void> {
+      const doneButtons = queryAllDeep(
+        dialog,
+        '.done-button, ytcp-button.done-button, ytcp-button, button, [role="button"]'
+      ) as HTMLElement[];
+      const closeBtn = doneButtons.find(
+        (b) =>
+          isElementVisible(b) &&
+          !isButtonDisabled(b) &&
+          (b.classList.contains('done-button') ||
+            /^(完了|保存|閉じる|キャンセル|done|save|close|cancel)$/i.test(
+              normalizeButtonText(b)
+            ))
+      );
+      if (closeBtn) {
+        clickDeepButton(closeBtn);
+        await sleep(200);
+      }
+    }
+
+    if (!matchedItem || !(matchedItem instanceof HTMLElement)) {
+      await closePlaylistDialog(dialogRoot);
+      return {
+        selected: false,
+        reason: `「${targetQuery}」に一致するポッドキャスト/再生リストが見つかりませんでした。`,
+      };
+    }
+
+    if (!isPlaylistItemChecked(matchedItem)) {
+      clickPlaylistItem(matchedItem);
+      await sleep(150);
+    }
+
+    await closePlaylistDialog(dialogRoot);
+
+    return { selected: true };
   }
 
   function normalizeYouTubeUrl(raw: string): string | null {
@@ -542,6 +707,14 @@ export function injectYouTubePublishHelper(): void {
       const { filled } = fillMetadataFields();
 
       if (filled > 0) {
+        if (job!.podcastPlaylistName) {
+          void selectPodcastPlaylist(job!.podcastPlaylistName).then((plResult) => {
+            if (!plResult.selected && plResult.reason) {
+              statusEl.style.color = '#e5a44d';
+              statusEl.textContent = `⚠️ ポッドキャスト選択をスキップしました: ${plResult.reason}`;
+            }
+          });
+        }
         statusEl.style.color = '#65c493';
         statusEl.textContent =
           '✅ タイトルとチャプター付き概要欄を入力しました！内容と公開範囲を確認してYouTube側の「保存/公開」を押してください。';
@@ -609,11 +782,13 @@ export function injectYouTubePublishHelper(): void {
         return;
       }
 
-      const setProgress = (msg: string) => {
+      const setProgress = (msg: string, publishedUrl?: string) => {
         statusEl.style.color = '#e5a44d';
         statusEl.textContent = msg;
-        reportResult('progress', msg);
+        reportResult('progress', msg, publishedUrl);
       };
+
+      let parentPostedUrl: string | undefined;
 
       try {
         // Step 1: Wait for upload file input (clicking Create -> Upload if modal isn't open yet)
@@ -674,7 +849,19 @@ export function injectYouTubePublishHelper(): void {
 
         const { videoUrl: initialUrl } = fillMetadataFields();
         let detectedVideoUrl = initialUrl;
-        await sleep(500);
+        await sleep(300);
+        if (autoCancelled) return;
+
+        if (job!.podcastPlaylistName) {
+          setProgress(`ポッドキャスト「${job!.podcastPlaylistName}」を選択中...`);
+          const plResult = await selectPodcastPlaylist(job!.podcastPlaylistName);
+          if (!plResult.selected && plResult.reason) {
+            statusEl.style.color = '#e5a44d';
+            statusEl.textContent = `⚠️ ポッドキャスト自動選択をスキップ: ${plResult.reason}`;
+            await sleep(500);
+          }
+        }
+        await sleep(300);
         if (autoCancelled) return;
 
         // Step 3: Advance wizard steps ("Next") until Visibility radio is visible
@@ -845,6 +1032,14 @@ export function injectXPublishHelper(): void {
     threadReplyText: string;
     expectedXHandle?: string;
     youtubeUrl?: string;
+    twoStepReply?: boolean;
+    replyText?: string;
+    thumbnailBase64?: string;
+    thumbnailFileName?: string;
+    thumbnailMimeType?: string;
+    replyDelayMinMs?: number;
+    replyDelayMaxMs?: number;
+    replyConfirmTimeoutMs?: number;
     autoSubmit?: boolean;
     fileName?: string;
     mimeType?: string;
@@ -923,6 +1118,42 @@ export function injectXPublishHelper(): void {
     el.dispatchEvent(new Event('input', { bubbles: true }));
   }
 
+  /** Lexical エディタ等でも確実に反映されるようペーストイベント優先で入力する */
+  function insertTextNaturally(el: HTMLElement, text: string): void {
+    el.focus();
+    try {
+      const sel = window.getSelection();
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      sel?.removeAllRanges();
+      sel?.addRange(range);
+    } catch {
+      // ignore selection failures in non-browser environments
+    }
+
+    if (typeof ClipboardEvent === 'function' && typeof DataTransfer === 'function') {
+      try {
+        const dt = new DataTransfer();
+        if (typeof dt.setData === 'function') {
+          dt.setData('text/plain', text);
+          const pasteEvent = new ClipboardEvent('paste', {
+            clipboardData: dt,
+            bubbles: true,
+            cancelable: true,
+          });
+          el.dispatchEvent(pasteEvent);
+          if ((el.textContent || '').trim().length > 0) {
+            return;
+          }
+        }
+      } catch {
+        // Fallback to execCommand / textContent below
+      }
+    }
+
+    setEditableText(el, text);
+  }
+
   function isButtonEnabled(btn: Element | null): btn is HTMLElement {
     if (!btn || !(btn instanceof HTMLElement)) return false;
     if (btn instanceof HTMLButtonElement && btn.disabled) return false;
@@ -938,15 +1169,92 @@ export function injectXPublishHelper(): void {
     );
   }
 
+  function findReplySubmitButton(): HTMLElement | null {
+    return (
+      document.querySelector<HTMLElement>('[data-testid="tweetButtonInline"]') ||
+      document.querySelector<HTMLElement>('[data-testid="tweetButton"]')
+    );
+  }
+
   chrome.runtime.sendMessage({ type: 'GET_PENDING_PUBLISH_JOB' }, (res) => {
     const job = res?.job as PublishJob | null;
     if (!job || job.platform !== 'x') return;
 
     const hasVideo = Boolean(job.hasVideo || job.videoBase64);
+    const hasThumbnail = Boolean(job.thumbnailBase64);
+    const isTwoStepReply = Boolean(job.twoStepReply && job.replyText);
     const mediaJobId = job.mediaJobId || job.id;
     let cachedVideoFile: File | null = null;
     let loadingVideoPromise: Promise<File> | null = null;
     let autoCancelled = false;
+
+    function buildThumbnailFile(): File | null {
+      if (!job!.thumbnailBase64) return null;
+      const bytes = base64ToBytes(job!.thumbnailBase64);
+      return new File([bytes], job!.thumbnailFileName || 'thumbnail.png', {
+        type: job!.thumbnailMimeType || 'image/png',
+      });
+    }
+
+    async function cancellableRandomDelay(minMs: number, maxMs: number): Promise<boolean> {
+      const lo = Math.max(0, minMs);
+      const hi = Math.max(lo, maxMs);
+      const total = lo + Math.floor(Math.random() * (hi - lo + 1));
+      const deadline = Date.now() + total;
+      while (Date.now() < deadline) {
+        if (autoCancelled) return false;
+        await sleep(Math.min(250, Math.max(1, deadline - Date.now())));
+      }
+      return !autoCancelled;
+    }
+
+    function waitForPostedStatusLink(
+      timeoutMs = 20_000
+    ): { promise: Promise<HTMLAnchorElement | null>; cancel: () => void } {
+      let done = false;
+      let observer: MutationObserver | null = null;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      let pollTimer: ReturnType<typeof setInterval> | null = null;
+      let resolvePromise!: (val: HTMLAnchorElement | null) => void;
+
+      const finish = (val: HTMLAnchorElement | null) => {
+        if (done) return;
+        done = true;
+        observer?.disconnect();
+        if (timer) clearTimeout(timer);
+        if (pollTimer) clearInterval(pollTimer);
+        resolvePromise(val);
+      };
+
+      const check = () => {
+        if (autoCancelled) {
+          finish(null);
+          return;
+        }
+        const link = document.querySelector<HTMLAnchorElement>(
+          '[data-testid="toast"] a[href*="/status/"]'
+        );
+        if (link?.href) {
+          finish(link);
+        }
+      };
+
+      const promise = new Promise<HTMLAnchorElement | null>((resolve) => {
+        resolvePromise = resolve;
+        timer = setTimeout(() => finish(null), timeoutMs);
+        if (typeof MutationObserver === 'function') {
+          observer = new MutationObserver(check);
+          observer.observe(document.body, { childList: true, subtree: true });
+        }
+        pollTimer = setInterval(check, 250);
+        check();
+      });
+
+      return {
+        promise,
+        cancel: () => finish(null),
+      };
+    }
 
     function reportResult(
       status: 'progress' | 'completed' | 'failed' | 'cancelled',
@@ -1075,9 +1383,13 @@ export function injectXPublishHelper(): void {
     statusEl.style.cssText =
       'font-size:12px;color:#c4bdb1;margin-bottom:10px;padding:7px 9px;background:#22252c;border-radius:8px;word-break:break-word;';
     statusEl.textContent = job.autoSubmit
-      ? '🤖 X.com への自動投稿を開始しています...'
+      ? isTwoStepReply
+        ? '🤖 X.com への2段階リプライ自動投稿を開始しています...'
+        : '🤖 X.com への自動投稿を開始しています...'
       : hasVideo
       ? '本文を自動セット済みです。下のボタンでポッドキャスト動画を添付し、確認後に「ポストする」を押してください。'
+      : hasThumbnail
+      ? '本文を自動セット済みです。下のボタンでサムネイル画像を添付し、確認後に「ポストする」を押してください。'
       : '本文を自動セット済みです。内容を確認して「ポストする」を押してください。';
 
     const btnCol = document.createElement('div');
@@ -1097,13 +1409,17 @@ export function injectXPublishHelper(): void {
     };
 
     const attachBtn = document.createElement('button');
-    attachBtn.textContent = '🎬 ポッドキャスト動画 (MP4) を添付';
+    attachBtn.textContent = hasVideo
+      ? '🎬 ポッドキャスト動画 (MP4) を添付'
+      : '🖼 サムネイル画像 (PNG) を添付';
     attachBtn.style.cssText =
       'background:#e56b43;color:#fff;border:none;border-radius:8px;padding:9px 12px;font-weight:700;font-size:12.5px;cursor:pointer;';
-    if (!hasVideo) attachBtn.style.display = 'none';
+    if (!hasVideo && !hasThumbnail) attachBtn.style.display = 'none';
 
     const copyReplyBtn = document.createElement('button');
-    copyReplyBtn.textContent = '📋 参照リンク（リプライ用）をコピー';
+    copyReplyBtn.textContent = isTwoStepReply
+      ? '📋 リプライ用リンク（2段階目）をコピー'
+      : '📋 参照リンク（リプライ用）をコピー';
     copyReplyBtn.style.cssText =
       'background:#2a2e36;color:#f4efe6;border:1px solid rgba(244,239,230,0.2);border-radius:8px;padding:8px 12px;font-weight:600;font-size:12px;cursor:pointer;';
 
@@ -1113,40 +1429,57 @@ export function injectXPublishHelper(): void {
       'background:#22252c;color:#c4bdb1;border:1px solid rgba(244,239,230,0.14);border-radius:7px;padding:6px 8px;font-size:11.5px;cursor:pointer;';
     if (!hasVideo) downloadBtn.style.display = 'none';
 
-    async function attachVideoToInput(input: HTMLInputElement): Promise<void> {
-      statusEl.style.color = '#e5a44d';
-      statusEl.textContent = 'MP4動画データを読み込み中...';
-      const file = await loadVideoFile((pct) => {
-        statusEl.textContent = `MP4動画データを読み込み中... (${pct}%)`;
-      });
+    async function attachFileToInput(input: HTMLInputElement, file: File): Promise<void> {
       const dt = new DataTransfer();
       dt.items.add(file);
       input.files = dt.files;
       input.dispatchEvent(new Event('change', { bubbles: true }));
     }
 
+    async function attachVideoToInput(input: HTMLInputElement): Promise<void> {
+      statusEl.style.color = '#e5a44d';
+      statusEl.textContent = 'MP4動画データを読み込み中...';
+      const file = await loadVideoFile((pct) => {
+        statusEl.textContent = `MP4動画データを読み込み中... (${pct}%)`;
+      });
+      await attachFileToInput(input, file);
+    }
+
     attachBtn.onclick = async () => {
-      if (!hasVideo) return;
+      if (!hasVideo && !hasThumbnail) return;
       const input = document.querySelector<HTMLInputElement>(
-        'input[data-testid="fileInput"], input[type="file"][accept*="video"]'
+        hasVideo
+          ? 'input[data-testid="fileInput"], input[type="file"][accept*="video"]'
+          : 'input[data-testid="fileInput"], input[type="file"][accept*="image"]'
       );
       if (!input) {
         statusEl.style.color = '#e5a44d';
         statusEl.textContent =
-          '投稿画面のメディア添付欄が見つかりませんでした。下の「MP4をローカル保存」からドラッグ＆ドロップしてください。';
+          '投稿画面のメディア添付欄が見つかりませんでした。手動で画像をドラッグ＆ドロップしてください。';
         return;
       }
 
       attachBtn.disabled = true;
       downloadBtn.disabled = true;
       try {
-        await attachVideoToInput(input);
-        statusEl.style.color = '#65c493';
-        statusEl.textContent =
-          '✅ 動画を添付しました！プレビューを確認して「ポストする」を押してください。';
+        if (hasVideo) {
+          await attachVideoToInput(input);
+          statusEl.style.color = '#65c493';
+          statusEl.textContent =
+            '✅ 動画を添付しました！プレビューを確認して「ポストする」を押してください。';
+        } else {
+          const thumbFile = buildThumbnailFile();
+          if (!thumbFile) {
+            throw new Error('サムネイル画像データがありません。');
+          }
+          await attachFileToInput(input, thumbFile);
+          statusEl.style.color = '#65c493';
+          statusEl.textContent =
+            '✅ サムネイル画像を添付しました！プレビューを確認して「ポストする」を押してください。';
+        }
       } catch (err) {
         statusEl.style.color = '#ef857d';
-        statusEl.textContent = `動画添付に失敗しました: ${String(err)}`;
+        statusEl.textContent = `メディア添付に失敗しました: ${String(err)}`;
       } finally {
         attachBtn.disabled = false;
         downloadBtn.disabled = false;
@@ -1154,9 +1487,12 @@ export function injectXPublishHelper(): void {
     };
 
     copyReplyBtn.onclick = () => {
-      void navigator.clipboard.writeText(job.threadReplyText).then(() => {
+      const textToCopy = isTwoStepReply ? job.replyText || job.threadReplyText : job.threadReplyText;
+      void navigator.clipboard.writeText(textToCopy).then(() => {
         statusEl.style.color = '#65c493';
-        statusEl.textContent = '✅ リプライ用の参照リンク一覧をコピーしました。';
+        statusEl.textContent = isTwoStepReply
+          ? '✅ リプライ用（YouTubeリンク）テキストをコピーしました。'
+          : '✅ リプライ用の参照リンク一覧をコピーしました。';
       });
     };
 
@@ -1208,11 +1544,13 @@ export function injectXPublishHelper(): void {
         return;
       }
 
-      const setProgress = (msg: string) => {
+      const setProgress = (msg: string, publishedUrl?: string) => {
         statusEl.style.color = '#e5a44d';
         statusEl.textContent = msg;
-        reportResult('progress', msg);
+        reportResult('progress', msg, publishedUrl);
       };
+
+      let parentPostedUrl: string | undefined;
 
       try {
         // Step 1: Wait for composer textarea
@@ -1231,11 +1569,11 @@ export function injectXPublishHelper(): void {
         }
 
         if (!(textarea.textContent || '').trim() && job!.postText) {
-          setEditableText(textarea, job!.postText);
+          insertTextNaturally(textarea, job!.postText);
           await sleep(300);
         }
 
-        // Step 2: Attach MP4 video if requested and wait for upload completion
+        // Step 2: Attach MP4 video or PNG thumbnail if requested and wait for upload completion
         if (hasVideo) {
           setProgress('2/4 ポッドキャスト動画 (MP4) を自動添付中...');
           let fileInput: HTMLInputElement | null = null;
@@ -1272,12 +1610,43 @@ export function injectXPublishHelper(): void {
             }
             await sleep(800);
           }
+        } else if (hasThumbnail) {
+          const thumbFile = buildThumbnailFile();
+          if (thumbFile) {
+            setProgress('2/4 サムネイル画像 (PNG) を自動添付中...');
+            let fileInput: HTMLInputElement | null = null;
+            const inputDeadline = Date.now() + 15_000;
+            while (!fileInput && Date.now() < inputDeadline) {
+              if (autoCancelled) return;
+              fileInput = document.querySelector<HTMLInputElement>(
+                'input[data-testid="fileInput"], input[type="file"][accept*="image"]'
+              );
+              if (fileInput) break;
+              await sleep(300);
+            }
+            if (autoCancelled) return;
+            if (fileInput) {
+              await attachFileToInput(fileInput, thumbFile);
+              setProgress('3/4 サムネイル画像のアップロード完了を待機中...');
+              const thumbDeadline = Date.now() + 30_000;
+              while (Date.now() < thumbDeadline) {
+                if (autoCancelled) return;
+                const postBtn = findPostButton();
+                const uploadingBar = document.querySelector('[role="progressbar"]');
+                const hasAttachment = Boolean(document.querySelector('[data-testid="attachments"]'));
+                if (isButtonEnabled(postBtn) && !uploadingBar && (hasAttachment || Date.now() > thumbDeadline - 28_500)) {
+                  break;
+                }
+                await sleep(300);
+              }
+            }
+          }
         }
 
         if (autoCancelled) return;
 
-        // Step 3: Click final Post button
-        setProgress('4/4 ポストボタンを自動クリック中...');
+        // Step 3: Click final Post button (with toast watcher started BEFORE clicking)
+        setProgress(isTwoStepReply ? '1段目（親ポスト）を投稿中...' : '4/4 ポストボタンを自動クリック中...');
         let postBtn: HTMLElement | null = null;
         const btnDeadline = Date.now() + 15_000;
         while (Date.now() < btnDeadline) {
@@ -1291,38 +1660,169 @@ export function injectXPublishHelper(): void {
         }
         if (autoCancelled) return;
         if (!postBtn) {
-          throw new Error('「ポストする」ボタンが有効になりませんでした。文字数や動画サイズをご確認ください。');
+          throw new Error('「ポストする」ボタンが有効になりませんでした。文字数やメディアサイズをご確認ください。');
         }
 
+        const parentTextareaRef = textarea;
+        const toastWatcher = waitForPostedStatusLink(20_000);
         postBtn.click();
 
-        // Step 4: Wait for post submission confirmation & capture status URL if shown in toast
+        let statusLink: HTMLAnchorElement | null = null;
         let postedUrl: string | undefined;
-        const confirmDeadline = Date.now() + 20_000;
-        while (Date.now() < confirmDeadline) {
+
+        if (isTwoStepReply) {
+          statusLink = await toastWatcher.promise;
+          postedUrl = statusLink?.href || undefined;
+        } else {
+          // 従来モードはトーストリンクまたは投稿フォーム消失の両方を監視（トースト取得を優先）
+          const confirmDeadline = Date.now() + 20_000;
+          const raceResult = await Promise.race([
+            toastWatcher.promise.then((link) => ({ kind: 'toast' as const, link })),
+            (async () => {
+              while (Date.now() < confirmDeadline) {
+                if (autoCancelled) return { kind: 'cancelled' as const };
+                await sleep(350);
+                const immediateLink = document.querySelector<HTMLAnchorElement>(
+                  '[data-testid="toast"] a[href*="/status/"]'
+                );
+                if (immediateLink?.href) {
+                  return { kind: 'toast' as const, link: immediateLink };
+                }
+                if (!document.querySelector('[data-testid="tweetTextarea_0"]')) {
+                  return { kind: 'gone' as const };
+                }
+              }
+              return { kind: 'timeout' as const };
+            })(),
+          ]);
+          toastWatcher.cancel();
+          if (raceResult.kind === 'toast' && raceResult.link?.href) {
+            statusLink = raceResult.link;
+            postedUrl = raceResult.link.href;
+          }
+        }
+
+        if (autoCancelled) return;
+
+        // Step 4: Two-step reply flow (navigate immediately from toast link -> natural random delay -> reply)
+        if (isTwoStepReply && job!.replyText) {
+          if (!statusLink || !postedUrl) {
+            cancelAutoBtn.style.display = 'none';
+            statusEl.style.color = '#e5a44d';
+            statusEl.textContent =
+              '⚠️ 親ポストは送信しましたが、トーストからURLを取得できなかったためリプライは手動で貼り付けてください。';
+            reportResult(
+              'completed',
+              '親ポスト送信完了（リプライは手動対応: トーストURL未検出）'
+            );
+            return;
+          }
+
+          parentPostedUrl = postedUrl;
+          // リプライ段階で失敗しても親ポストのURL記録が失われないよう即座に通知
+          setProgress('親ポストを公開しました。親ポスト画面へ移動中...', parentPostedUrl);
+
+          // トーストが消える前に即座にクリックして親ポスト画面へ SPA 遷移する
+          statusLink.click();
+          await sleep(300);
           if (autoCancelled) return;
-          const toastLink = document.querySelector<HTMLAnchorElement>(
-            '[data-testid="toast"] a[href*="/status/"]'
+
+          // 親ポスト画面の新しいリプライ入力欄を準備（必要なら返信ボタンを押す）
+          let replyEditor: HTMLElement | null = null;
+          const replyOpenDeadline = Date.now() + 15_000;
+          let triedReplyBtn = false;
+          while (!replyEditor && Date.now() < replyOpenDeadline) {
+            if (autoCancelled) return;
+            const candidate = document.querySelector<HTMLElement>('[data-testid="tweetTextarea_0"]');
+            if (candidate && candidate !== parentTextareaRef) {
+              replyEditor = candidate;
+              break;
+            }
+            if (!triedReplyBtn && !document.contains(parentTextareaRef)) {
+              const openReplyBtn = document.querySelector<HTMLElement>('[data-testid="reply"]');
+              if (openReplyBtn) {
+                triedReplyBtn = true;
+                openReplyBtn.click();
+              }
+            }
+            await sleep(300);
+          }
+          if (autoCancelled) return;
+
+          if (!replyEditor) {
+            throw new Error(
+              `親ポストは公開済みですが（${postedUrl}）、リプライ入力欄が見つからなかったため手動で返信してください。`
+            );
+          }
+
+          const minDelay = job!.replyDelayMinMs ?? 8000;
+          const maxDelay = job!.replyDelayMaxMs ?? 15000;
+          setProgress('親ポスト投稿完了！自然な間隔を空けて本編リンクをリプライ投稿します...');
+          const kept = await cancellableRandomDelay(minDelay, maxDelay);
+          if (!kept) return;
+
+          insertTextNaturally(replyEditor, job!.replyText);
+          const postPasteKept = await cancellableRandomDelay(
+            Math.min(600, minDelay),
+            Math.min(1400, maxDelay)
           );
-          if (toastLink?.href) {
-            postedUrl = toastLink.href;
-            break;
+          if (!postPasteKept) return;
+
+          const confirmTimeout = job!.replyConfirmTimeoutMs ?? 12_000;
+          let replySubmitBtn: HTMLElement | null = null;
+          const replyBtnDeadline = Date.now() + confirmTimeout;
+          while (Date.now() < replyBtnDeadline) {
+            if (autoCancelled) return;
+            const candidate = findReplySubmitButton();
+            if (isButtonEnabled(candidate)) {
+              replySubmitBtn = candidate;
+              break;
+            }
+            await sleep(250);
           }
-          const composerGone = !document.querySelector('[data-testid="tweetTextarea_0"]');
-          if (composerGone) {
-            break;
+          if (autoCancelled) return;
+          if (!replySubmitBtn) {
+            throw new Error(
+              `リプライの「返信」ボタンが有効になりませんでした（親ポスト: ${postedUrl}）。`
+            );
           }
-          await sleep(400);
+
+          setProgress('2段目（YouTubeリンクのリプライ）を送信中...');
+          replySubmitBtn.click();
+
+          let replyConfirmed = false;
+          const replyConfirmDeadline = Date.now() + confirmTimeout;
+          while (Date.now() < replyConfirmDeadline) {
+            if (autoCancelled) return;
+            const currentEditor = document.querySelector<HTMLElement>('[data-testid="tweetTextarea_0"]');
+            if (!currentEditor || !(currentEditor.textContent || '').trim()) {
+              replyConfirmed = true;
+              break;
+            }
+            await sleep(250);
+          }
+          if (autoCancelled) return;
+          if (!replyConfirmed) {
+            throw new Error(
+              `2段目リプライの送信完了を確認できませんでした（親ポストは公開済み: ${postedUrl}）。`
+            );
+          }
         }
 
         cancelAutoBtn.style.display = 'none';
         statusEl.style.color = '#65c493';
         statusEl.textContent = postedUrl
-          ? `✅ X.com への投稿を完了しました！ (${postedUrl})`
+          ? isTwoStepReply
+            ? `✅ X.com 2段階リプライ投稿を完了しました！ (${postedUrl})`
+            : `✅ X.com への投稿を完了しました！ (${postedUrl})`
           : '✅ X.com への投稿を完了しました！';
         reportResult(
           'completed',
-          postedUrl ? `X.com 投稿完了: ${postedUrl}` : 'X.com への投稿を完了しました。',
+          postedUrl
+            ? isTwoStepReply
+              ? `X.com 2段階リプライ投稿完了: ${postedUrl}`
+              : `X.com 投稿完了: ${postedUrl}`
+            : 'X.com への投稿を完了しました。',
           postedUrl
         );
       } catch (err) {
@@ -1331,7 +1831,7 @@ export function injectXPublishHelper(): void {
         cancelAutoBtn.style.display = 'none';
         statusEl.style.color = '#ef857d';
         statusEl.textContent = `⚠️ 自動投稿でエラー: ${msg}`;
-        reportResult('failed', msg);
+        reportResult('failed', msg, parentPostedUrl);
       }
     }
 

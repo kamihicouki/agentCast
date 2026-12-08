@@ -43,7 +43,9 @@ import {
   buildXPostPayload,
   buildYouTubeMetadata,
   buildYouTubeStudioUploadUrl,
+  isXTwoStepReplyMode,
   readBlobChunkAsBase64,
+  shouldAttachThumbnailToXPost,
   shouldAttachVideoToXPost,
 } from '../../shared/publish-utils';
 import { parseZennRssXml } from '../../extractors/zenn';
@@ -2396,6 +2398,30 @@ async function renderEpisodeMp4InOffscreen(
   };
 }
 
+async function renderEpisodeThumbnailInOffscreen(
+  episodeId: string
+): Promise<{ thumbnailBase64: string; fileName: string; mimeType: string } | null> {
+  await ensureOffscreenDocument();
+  const res = (await chrome.runtime.sendMessage({
+    type: 'OFFSCREEN_RENDER_THUMBNAIL',
+    episodeId,
+  } satisfies RuntimeRequest)) as {
+    ok?: boolean;
+    error?: string;
+    thumbnailBase64?: string;
+    fileName?: string;
+    mimeType?: string;
+  };
+  if (!res?.ok || !res.thumbnailBase64) {
+    throw new Error(res?.error || 'サムネイル画像の生成に失敗しました。');
+  }
+  return {
+    thumbnailBase64: res.thumbnailBase64,
+    fileName: res.fileName || 'thumbnail.png',
+    mimeType: res.mimeType || 'image/png',
+  };
+}
+
 async function launchPublishPlatformStep(platform: 'youtube' | 'x'): Promise<void> {
   const episodeId = publishPipeline.episodeId;
   if (!episodeId) {
@@ -2429,6 +2455,7 @@ async function launchPublishPlatformStep(platform: 'youtube' | 'x'): Promise<voi
       threadReplyText: '',
       visibility: settings.publish.youtubeDefaultVisibility,
       channelName: settings.publish.youtubeChannelName,
+      podcastPlaylistName: (settings.publish.youtubePodcastName || '').trim() || undefined,
       autoSubmit: publishPipeline.autoSubmit,
       fileName: publishPipeline.fileName,
       mimeType: 'video/mp4',
@@ -2443,15 +2470,29 @@ async function launchPublishPlatformStep(platform: 'youtube' | 'x'): Promise<voi
   // X.com step (incorporates YouTube URL if available)
   const ytUrl = publishPipeline.youtubeUrl || episode.publishedYouTubeUrl;
   const xPayload = buildXPostPayload(episode, settings.publish, { youtubeUrl: ytUrl });
+  const twoStepMode = isXTwoStepReplyMode(settings.publish);
+  const attachThumbnail = shouldAttachThumbnailToXPost(settings.publish);
   const targetUrl = `https://x.com/compose/post?text=${encodeURIComponent(xPayload.postText)}`;
   const attachVideo = shouldAttachVideoToXPost(settings.publish, {
     isYtToXAutoLink: publishPipeline.isYtToXAutoLink,
     hasVideo: publishPipeline.hasVideo,
   });
 
-  publishPipeline.message = ytUrl
-    ? 'YouTube URL を含めて X.com 自動投稿を開始しています...'
-    : 'X.com を開いて自動投稿を開始しています...';
+  let thumbnailData: { thumbnailBase64: string; fileName: string; mimeType: string } | null = null;
+  if (attachThumbnail && !attachVideo) {
+    try {
+      thumbnailData = await renderEpisodeThumbnailInOffscreen(episodeId);
+    } catch (err) {
+      console.warn('[agentCast] サムネイル PNG 生成に失敗したためテキストのみで続行します:', err);
+    }
+  }
+
+  publishPipeline.message =
+    twoStepMode && ytUrl
+      ? 'サムネイル付き2段階リプライ方式で X.com 自動投稿を開始しています...'
+      : ytUrl
+        ? 'YouTube URL を含めて X.com 自動投稿を開始しています...'
+        : 'X.com を開いて自動投稿を開始しています...';
   broadcastPublishStatus();
 
   const job: PendingPublishJob = {
@@ -2466,6 +2507,11 @@ async function launchPublishPlatformStep(platform: 'youtube' | 'x'): Promise<voi
     threadReplyText: xPayload.threadReplyText,
     expectedXHandle: settings.publish.xAccountHandle,
     youtubeUrl: ytUrl,
+    twoStepReply: twoStepMode && Boolean(xPayload.replyText),
+    replyText: xPayload.replyText || undefined,
+    thumbnailBase64: thumbnailData?.thumbnailBase64,
+    thumbnailFileName: thumbnailData?.fileName,
+    thumbnailMimeType: thumbnailData?.mimeType,
     autoSubmit: publishPipeline.autoSubmit,
     fileName: attachVideo ? publishPipeline.fileName : undefined,
     mimeType: 'video/mp4',
@@ -2582,15 +2628,37 @@ async function handlePublishResult(msg: {
   message?: string;
   publishedUrl?: string;
 }): Promise<void> {
+  const episodeId = pendingPublishJob?.episodeId || publishPipeline.episodeId;
+
+  const persistPublishedUrl = async (url: string | undefined) => {
+    if (!episodeId || !url) return;
+    const nowIso = new Date().toISOString();
+    if (msg.platform === 'youtube') {
+      await db.episodes.update(episodeId, {
+        publishedYouTubeUrl: url,
+        publishedYouTubeAt: nowIso,
+        updatedAt: nowIso,
+      });
+      publishPipeline.youtubeUrl = url;
+    } else if (msg.platform === 'x') {
+      await db.episodes.update(episodeId, {
+        publishedXUrl: url,
+        publishedXAt: nowIso,
+        updatedAt: nowIso,
+      });
+      publishPipeline.xUrl = url;
+    }
+    broadcastEvent({ type: 'EPISODES_UPDATED', episodeId });
+  };
+
   if (msg.status === 'progress') {
+    await persistPublishedUrl(msg.publishedUrl);
     if (publishPipeline.running) {
       publishPipeline.message = msg.message || publishPipeline.message;
       broadcastPublishStatus();
     }
     return;
   }
-
-  const episodeId = pendingPublishJob?.episodeId || publishPipeline.episodeId;
 
   if (msg.status === 'completed') {
     if (episodeId) {
@@ -2636,6 +2704,9 @@ async function handlePublishResult(msg: {
     resetPublishPipeline(msg.message || '自動投稿が完了しました！', '');
     return;
   }
+
+  // 親ポスト公開後のリプライ失敗など、部分的にURLが確定している場合は失敗/中止でも保存する
+  await persistPublishedUrl(msg.publishedUrl);
 
   if (msg.status === 'cancelled') {
     cancelPublishPipeline(msg.message || '自動投稿を中止しました。');

@@ -36,6 +36,30 @@ export function extractYouTubeChannelId(input: string): string | null {
   return null;
 }
 
+/**
+ * 入力文字列（PL... そのまま、または YouTube Studio / YouTube の URL）から再生リスト ID を抽出する。
+ */
+export function extractYouTubePlaylistId(input: string): string | null {
+  const trimmed = (input || '').trim();
+  if (!trimmed) return null;
+
+  if (/^PL[0-9A-Za-z_-]{10,}$/.test(trimmed)) {
+    return trimmed;
+  }
+
+  const queryMatch = /[?&]list=(PL[0-9A-Za-z_-]{10,})/i.exec(trimmed);
+  if (queryMatch?.[1]) {
+    return queryMatch[1];
+  }
+
+  const pathMatch = /\/playlist\/(PL[0-9A-Za-z_-]{10,})/i.exec(trimmed);
+  if (pathMatch?.[1]) {
+    return pathMatch[1];
+  }
+
+  return null;
+}
+
 export function buildYouTubeStudioUploadUrl(channelIdOrUrl: string): string {
   const channelId = extractYouTubeChannelId(channelIdOrUrl);
   if (channelId) {
@@ -188,11 +212,29 @@ function truncateByXWeight(text: string, maxWeight: number): string {
   return `${out.trimEnd()}${ellipsis}`;
 }
 
+/**
+ * X 投稿が「サムネイル付き2段階リプライ」モードかどうかを判定する。
+ */
+export function isXTwoStepReplyMode(
+  publish: Pick<PublishSettings, 'xPostMediaMode'>
+): boolean {
+  return publish.xPostMediaMode === 'reply_link_with_thumbnail';
+}
+
+/**
+ * X 投稿の親ポストにエピソードのサムネイル PNG を添付すべきかを判定する。
+ */
+export function shouldAttachThumbnailToXPost(
+  publish: Pick<PublishSettings, 'xPostMediaMode'>
+): boolean {
+  return publish.xPostMediaMode === 'reply_link_with_thumbnail';
+}
+
 export function buildXPostPayload(
   episode: PodcastEpisode,
   publish: PublishSettings,
   options?: { youtubeUrl?: string }
-): { postText: string; threadReplyText: string } {
+): { postText: string; threadReplyText: string; replyText: string } {
   const topicChapters = episode.chapters.filter(
     (c) => !/^(オープニング|導入|エンディング)[:：]?$/i.test(c.title.trim())
   );
@@ -203,26 +245,43 @@ export function buildXPostPayload(
 
   const tags = normalizeHashtags(publish.xHashtags, '#agentCast');
   const mode = publish.xPostMediaMode;
-  const includeYtUrl =
-    mode === 'video_only' || mode === 'text_only'
+  const twoStepMode = mode === 'reply_link_with_thumbnail';
+  const rawYoutubeUrl = (options?.youtubeUrl || episode.publishedYouTubeUrl || '').trim();
+  const includeYtUrlInParent =
+    twoStepMode || mode === 'video_only' || mode === 'text_only'
       ? false
       : publish.xIncludeYouTubeUrl !== false;
-  const youtubeUrl = includeYtUrl
-    ? (options?.youtubeUrl || episode.publishedYouTubeUrl || '').trim()
-    : '';
+  const youtubeUrlInParent = includeYtUrlInParent ? rawYoutubeUrl : '';
 
-  // X counts any URL as 23 weighted chars and full-width/CJK chars as 2 weighted chars (max 280).
-  // Always reserve space for hashtags and the YouTube URL so neither is ever truncated.
-  const urlLine = youtubeUrl ? `📺 ${youtubeUrl}` : '';
-  const footer = [tags, urlLine].filter(Boolean).join('\n\n');
+  const totalSec =
+    episode.totalDurationSec ||
+    episode.chapters.reduce((sum, ch) => sum + (ch.durationSec || 0), 0);
+  const durationMin = totalSec > 0 ? Math.max(1, Math.round(totalSec / 60)) : 0;
 
-  const rawBody = [
-    `🎙 ${episode.title}`,
-    episode.subtitle ? episode.subtitle.slice(0, 64) : '',
-    highlights,
-  ]
-    .filter(Boolean)
-    .join('\n\n');
+  // X は URL を 23 重み文字、全角/CJK 文字を 2 重み文字としてカウントする（上限 280）。
+  // ハッシュタグ・URL・リプ欄誘導文を末尾に優先確保し、本文側のみを切り詰める。
+  const urlLine = youtubeUrlInParent ? `📺 ${youtubeUrlInParent}` : '';
+  const twoStepCue =
+    twoStepMode && rawYoutubeUrl
+      ? durationMin > 0
+        ? `約${durationMin}分 · 本編リンクはリプ欄へ 👇`
+        : '本編リンクはリプ欄へ 👇'
+      : '';
+  const footer = twoStepMode
+    ? [twoStepCue, tags].filter(Boolean).join('\n\n')
+    : [tags, urlLine].filter(Boolean).join('\n\n');
+
+  const rawBody = twoStepMode
+    ? [`🎙 ${episode.title}`, highlights || episode.subtitle.slice(0, 64)]
+        .filter(Boolean)
+        .join('\n\n')
+    : [
+        `🎙 ${episode.title}`,
+        episode.subtitle ? episode.subtitle.slice(0, 64) : '',
+        highlights,
+      ]
+        .filter(Boolean)
+        .join('\n\n');
 
   const X_MAX_WEIGHTED_CHARS = 276;
   const footerWeight = footer ? xWeightedLength(footer) : 0;
@@ -232,9 +291,16 @@ export function buildXPostPayload(
 
   const postText = [trimmedBody, footer].filter(Boolean).join('\n\n');
 
+  // 2段階リプライ方式の本編リンク用リプライ本文（YouTube URL がない場合は空文字）
+  const replyText =
+    twoStepMode && rawYoutubeUrl
+      ? `🎧 本編はこちら（YouTube / YouTube Music）\n${rawYoutubeUrl}`
+      : '';
+
   const replyLines: string[] = ['【今回の参照リンク＆チャプター】'];
-  if (youtubeUrl) {
-    replyLines.push(`📺 YouTube版\n${youtubeUrl}`);
+  const refYoutubeUrl = twoStepMode ? rawYoutubeUrl : youtubeUrlInParent;
+  if (refYoutubeUrl) {
+    replyLines.push(`📺 YouTube版\n${refYoutubeUrl}`);
   }
   const seen = new Set<string>();
   for (const ch of episode.chapters) {
@@ -246,7 +312,7 @@ export function buildXPostPayload(
   }
   const threadReplyText = replyLines.slice(0, 8).join('\n');
 
-  return { postText, threadReplyText };
+  return { postText, threadReplyText, replyText };
 }
 
 export function shouldAttachVideoToXPost(

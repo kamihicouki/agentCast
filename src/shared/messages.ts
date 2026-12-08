@@ -72,6 +72,7 @@ export type RuntimeRequest =
   | { type: 'OFFSCREEN_GET_STATE' }
   | { type: 'OFFSCREEN_STATE_PUSH'; state: PlaybackState }
   | { type: 'OFFSCREEN_RENDER_MP4'; episodeId: string; jobId: string }
+  | { type: 'OFFSCREEN_RENDER_THUMBNAIL'; episodeId: string }
   | { type: 'TRIGGER_DEV_RELOAD_NOW' }
   | { type: 'GET_DEV_BUILD_STATUS' }
   | { type: 'UPDATE_SETTINGS'; settings: Partial<ExtensionSettings> }
@@ -132,8 +133,21 @@ export interface PendingPublishJob {
   threadReplyText: string;
   visibility?: 'unlisted' | 'private' | 'public';
   channelName?: string;
+  /** YouTube 公開時に自動追加するポッドキャスト名または再生リストID (PL...) */
+  podcastPlaylistName?: string;
   expectedXHandle?: string;
   youtubeUrl?: string;
+  /** 2段階リプライ方式を有効にするか */
+  twoStepReply?: boolean;
+  /** 2段階目のリプライ本文（YouTubeリンク等） */
+  replyText?: string;
+  /** 親ポストに添付するサムネイル画像の Base64 */
+  thumbnailBase64?: string;
+  thumbnailFileName?: string;
+  thumbnailMimeType?: string;
+  /** リプライ送信前のランダム待機下限・上限 (ms) */
+  replyDelayMinMs?: number;
+  replyDelayMaxMs?: number;
   autoSubmit?: boolean;
   fileName?: string;
   mimeType?: string;
