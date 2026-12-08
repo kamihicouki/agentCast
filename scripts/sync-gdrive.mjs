@@ -404,15 +404,19 @@ export async function runSyncCli(options = {}) {
   const maxRetries = options.maxRetries ?? resolveNonNegativeInt(env.AGENTCAST_GDRIVE_MAX_RETRIES, DEFAULT_MAX_RETRIES);
   const baseDelayMs = options.baseDelayMs ?? resolveNonNegativeInt(env.AGENTCAST_GDRIVE_RETRY_BASE_MS, DEFAULT_BASE_DELAY_MS);
   const maxDelayMs = options.maxDelayMs ?? resolveNonNegativeInt(env.AGENTCAST_GDRIVE_RETRY_MAX_MS, DEFAULT_MAX_DELAY_MS);
+  const execGdrive = options.execGdrive ?? defaultExecGdrive;
+  const sleep = options.sleep ?? defaultSleep;
+  const randomFn = options.randomFn ?? Math.random;
 
-  const runGdrive = (args) =>
+  // Use for idempotent Drive commands (readonly ls, mutate update).
+  const runIdempotentGdrive = (args) =>
     runGdriveWithRetry(args, {
       maxRetries,
       baseDelayMs,
       maxDelayMs,
-      execGdrive: options.execGdrive ?? defaultExecGdrive,
-      sleep: options.sleep ?? defaultSleep,
-      randomFn: options.randomFn ?? Math.random,
+      execGdrive,
+      sleep,
+      randomFn,
       log: warn,
     });
 
@@ -422,7 +426,7 @@ export async function runSyncCli(options = {}) {
     if (!forceRefresh && folderListings.has(folderId)) {
       return folderListings.get(folderId);
     }
-    const out = await runGdrive(['readonly', 'ls', folderId, '--json']);
+    const out = await runIdempotentGdrive(['readonly', 'ls', folderId, '--json']);
     if (!out) {
       folderListings.set(folderId, []);
       return [];
@@ -433,32 +437,113 @@ export async function runSyncCli(options = {}) {
     return items;
   }
 
-  async function ensureSubfolder(parentId, folderName) {
-    const items = await listFolderJson(parentId);
-    const existing = items.find(
+  function findFolderItem(items, folderName) {
+    return items.find(
       (item) =>
         item.name === folderName &&
         (item.mimeType === 'application/vnd.google-apps.folder' || item.type === 'folder')
     );
+  }
+
+  async function ensureSubfolder(parentId, folderName) {
+    const items = await listFolderJson(parentId);
+    const existing = findFolderItem(items, folderName);
     if (existing?.id) {
       return existing.id;
     }
-    const createdRaw = await runGdrive(['mutate', 'mkdir', folderName, '--parent', parentId, '--json']);
-    try {
-      const created = JSON.parse(createdRaw);
-      if (created?.id) {
-        items.push({ id: created.id, name: folderName, mimeType: 'application/vnd.google-apps.folder' });
-        return created.id;
+
+    // Re-check folder listing before retrying mkdir so a partially succeeded 5xx/timeout never creates duplicates.
+    let attempt = 0;
+    while (true) {
+      try {
+        const createdRaw = String(
+          (await execGdrive(['mutate', 'mkdir', folderName, '--parent', parentId, '--json'])) ?? ''
+        ).trim();
+        try {
+          const created = JSON.parse(createdRaw);
+          if (created?.id) {
+            const cachedList = folderListings.get(parentId) || [];
+            cachedList.push({
+              id: created.id,
+              name: folderName,
+              mimeType: 'application/vnd.google-apps.folder',
+            });
+            folderListings.set(parentId, cachedList);
+            return created.id;
+          }
+        } catch {
+          // Fallback lookup
+        }
+        const refreshed = await listFolderJson(parentId, { forceRefresh: true });
+        const found = findFolderItem(refreshed, folderName) ?? refreshed.find((item) => item.name === folderName);
+        if (!found?.id) {
+          throw new Error(`Failed to create or locate Drive folder "${folderName}" under ${parentId}`);
+        }
+        return found.id;
+      } catch (err) {
+        if (attempt >= maxRetries || !isRetryableGdriveError(err)) {
+          throw err;
+        }
+        const delayMs = computeBackoffDelayMs(attempt, { baseDelayMs, maxDelayMs, randomFn });
+        attempt++;
+        warn(
+          `[sync-gdrive] Retryable Drive API error on mkdir "${folderName}" (attempt ${attempt}/${maxRetries}); backing off ${delayMs}ms and checking for existing folder...`
+        );
+        await sleep(delayMs);
+        const refreshed = await listFolderJson(parentId, { forceRefresh: true });
+        const alreadyCreated = findFolderItem(refreshed, folderName);
+        if (alreadyCreated?.id) {
+          return alreadyCreated.id;
+        }
       }
-    } catch {
-      // Fallback lookup
     }
-    const refreshed = await listFolderJson(parentId, { forceRefresh: true });
-    const found = refreshed.find((item) => item.name === folderName);
-    if (!found?.id) {
-      throw new Error(`Failed to create or locate Drive folder "${folderName}" under ${parentId}`);
+  }
+
+  async function uploadFileWithoutDuplicates(parentFolderId, baseName, absPath, relPath) {
+    // Re-check folder listing before retrying upload so a server-side created item is updated instead of duplicated.
+    let attempt = 0;
+    while (true) {
+      try {
+        const raw = String(
+          (await execGdrive(['mutate', 'upload', absPath, '--json', '--parent', parentFolderId])) ?? ''
+        ).trim();
+        let fileId;
+        try {
+          const parsed = JSON.parse(raw);
+          fileId = parsed?.id;
+        } catch {
+          // Lookup if --json format varied
+        }
+        if (!fileId) {
+          const found = (await listFolderJson(parentFolderId, { forceRefresh: true })).find(
+            (item) => item.name === baseName
+          );
+          fileId = found?.id;
+        }
+        if (fileId && folderListings.has(parentFolderId)) {
+          folderListings.get(parentFolderId).push({ id: fileId, name: baseName });
+        }
+        log(`  + uploaded ${relPath}`);
+        return fileId;
+      } catch (err) {
+        if (attempt >= maxRetries || !isRetryableGdriveError(err)) {
+          throw err;
+        }
+        const delayMs = computeBackoffDelayMs(attempt, { baseDelayMs, maxDelayMs, randomFn });
+        attempt++;
+        warn(
+          `[sync-gdrive] Retryable Drive API error on upload "${relPath}" (attempt ${attempt}/${maxRetries}); backing off ${delayMs}ms and checking for existing file...`
+        );
+        await sleep(delayMs);
+        const refreshed = await listFolderJson(parentFolderId, { forceRefresh: true });
+        const existingAfterError = refreshed.find((item) => item.name === baseName);
+        if (existingAfterError?.id) {
+          await runIdempotentGdrive(['mutate', 'update', existingAfterError.id, absPath]);
+          log(`  ↻ updated ${relPath}`);
+          return existingAfterError.id;
+        }
+      }
     }
-    return found.id;
   }
 
   const cacheKey = `${distFolderId}/${targetSubfolderName}`;
@@ -529,26 +614,10 @@ export async function runSyncCli(options = {}) {
     }
 
     if (fileId) {
-      await runGdrive(['mutate', 'update', fileId, absPath]);
+      await runIdempotentGdrive(['mutate', 'update', fileId, absPath]);
       log(`  ↻ updated ${relPath}`);
     } else {
-      const raw = await runGdrive(['mutate', 'upload', absPath, '--json', '--parent', parentFolderId]);
-      try {
-        const parsed = JSON.parse(raw);
-        fileId = parsed?.id;
-      } catch {
-        // Lookup if --json format varied
-      }
-      if (!fileId) {
-        const found = (await listFolderJson(parentFolderId, { forceRefresh: true })).find(
-          (item) => item.name === baseName
-        );
-        fileId = found?.id;
-      }
-      if (fileId && folderListings.has(parentFolderId)) {
-        folderListings.get(parentFolderId).push({ id: fileId, name: baseName });
-      }
-      log(`  + uploaded ${relPath}`);
+      fileId = await uploadFileWithoutDuplicates(parentFolderId, baseName, absPath, relPath);
     }
 
     cache.files[relPath] = { id: fileId, sha256: digest };

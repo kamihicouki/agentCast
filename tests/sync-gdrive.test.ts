@@ -155,6 +155,58 @@ describe('scripts/sync-gdrive retry & backoff', () => {
     ).rejects.toThrow('forbidden');
     expect(execGdrive).toHaveBeenCalledTimes(1);
   });
+
+  it('avoids duplicate upload when a failed upload actually created the file server-side', async () => {
+    const work = makeTempDir();
+    const distDir = path.join(work, 'dist');
+    const cachePath = path.join(work, '.gdrive-sync-cache.json');
+    fs.mkdirSync(distDir, { recursive: true });
+    fs.writeFileSync(path.join(distDir, 'build-meta.json'), '{"buildId":"1"}');
+
+    let serverHasFile = false;
+    const ops: string[] = [];
+
+    const execGdrive = vi.fn((args: string[]) => {
+      if (args[0] === 'readonly' && args[1] === 'ls') {
+        const folderId = args[2];
+        if (folderId === DEFAULT_DIST_FOLDER_ID) {
+          return JSON.stringify([{ id: 'folder_main', name: 'main', mimeType: 'application/vnd.google-apps.folder' }]);
+        }
+        return JSON.stringify(serverHasFile ? [{ id: 'created_despite_503', name: 'build-meta.json' }] : []);
+      }
+      if (args[0] === 'mutate' && args[1] === 'upload') {
+        ops.push('upload');
+        // Simulate server created the file before returning 503
+        serverHasFile = true;
+        const err = new Error('503 Service Unavailable') as Error & { stderr?: string };
+        err.stderr = 'Error 503: backendError';
+        throw err;
+      }
+      if (args[0] === 'mutate' && args[1] === 'update') {
+        ops.push(`update:${args[2]}`);
+        return '{}';
+      }
+      throw new Error(`Unexpected gdrive args: ${args.join(' ')}`);
+    });
+
+    const res = await runSyncCli({
+      argv: ['--branch', 'main', '--api'],
+      env: {},
+      distDir,
+      cachePath,
+      homeDir: work,
+      execGdrive,
+      sleep: async () => {},
+      log: () => {},
+      warn: () => {},
+    });
+
+    expect(res).toMatchObject({ mode: 'api', uploadedCount: 1, skippedCount: 0 });
+    expect(ops).toEqual(['upload', 'update:created_despite_503']);
+    expect(loadAllCache(cachePath).targets[`${DEFAULT_DIST_FOLDER_ID}/main`].files['build-meta.json']?.id).toBe(
+      'created_despite_503'
+    );
+  });
 });
 
 describe('scripts/sync-gdrive incremental cache persistence', () => {
