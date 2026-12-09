@@ -369,12 +369,16 @@ export async function runDomSubmitPromptInWebSession(
     }
   }
 
-  if (!submitVerified) {
+  // Only retry if the first dispatch was an Enter fallback OR the composer still holds the full unsent text
+  // (avoids duplicate submissions when the provider accepted the first click with delayed UI feedback).
+  const composerStillUnsent =
+    submittedLen > 0 && getComposerLength(composer) >= Math.floor(submittedLen * 0.8);
+  if (!submitVerified && (submitMethod === 'enter' || composerStillUnsent)) {
     const retryBtn = findEnabledSendButton();
-    if (retryBtn) {
+    if (retryBtn && (submitMethod === 'enter' || retryBtn === sendBtn)) {
       submitMethod = 'button';
       retryBtn.click();
-    } else {
+    } else if (submitMethod === 'enter') {
       composer.focus();
       composer.dispatchEvent(
         new KeyboardEvent('keydown', {
@@ -776,7 +780,8 @@ export function runDomReadWebSessionState(
     isThinking = true;
   }
 
-  const debugInfo = `url=${window.location.pathname} count=${responseCount} gen=${isGenerating} think=${isThinking} ui=${hasCompletionUi}`;
+  const hasChatPath = /\/(app|c)\/[a-zA-Z0-9_-]+/.test(window.location.pathname);
+  const debugInfo = `chatPath=${hasChatPath} count=${responseCount} gen=${isGenerating} think=${isThinking} ui=${hasCompletionUi}`;
 
   return {
     ok: true,
