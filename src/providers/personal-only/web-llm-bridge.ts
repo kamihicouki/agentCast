@@ -114,6 +114,7 @@ export async function runDomSubmitPromptInWebSession(
   provider: 'chatgpt' | 'gemini',
   promptText: string
 ): Promise<WebSessionSubmitResult> {
+  try {
   const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
   const isJsdom = typeof navigator !== 'undefined' && /jsdom/i.test(navigator.userAgent || '');
   const d = (ms: number) => (isJsdom ? Math.min(ms, 15) : ms);
@@ -256,10 +257,45 @@ export async function runDomSubmitPromptInWebSession(
     }
 
     if (!insertedViaExec) {
-      el.innerHTML = '';
-      const p = document.createElement('p');
-      p.textContent = text;
-      el.appendChild(p);
+      // Clear without innerHTML (gemini.google.com enforces Trusted Types and throws on innerHTML = '')
+      if (typeof el.replaceChildren === 'function') {
+        el.replaceChildren();
+      } else {
+        el.textContent = '';
+      }
+
+      // 2. Try synthetic ClipboardEvent('paste') for Quill/ProseMirror in background tabs
+      let insertedViaPaste = false;
+      try {
+        if (typeof DataTransfer !== 'undefined' && typeof ClipboardEvent !== 'undefined') {
+          const dt = new DataTransfer();
+          dt.setData('text/plain', text);
+          el.dispatchEvent(
+            new ClipboardEvent('paste', {
+              clipboardData: dt,
+              bubbles: true,
+              cancelable: true,
+            })
+          );
+          if (getComposerLength(el) >= expectedMinLen) {
+            insertedViaPaste = true;
+          }
+        }
+      } catch {
+        // Fall back to direct DOM node insertion below
+      }
+
+      // 3. Fallback: direct DOM <p> insertion (Trusted Types safe)
+      if (!insertedViaPaste) {
+        if (typeof el.replaceChildren === 'function') {
+          el.replaceChildren();
+        } else {
+          el.textContent = '';
+        }
+        const p = document.createElement('p');
+        p.textContent = text;
+        el.appendChild(p);
+      }
     }
 
     try {
@@ -422,6 +458,14 @@ export async function runDomSubmitPromptInWebSession(
     submitMethod,
     submitVerified,
   };
+  } catch (err) {
+    return {
+      ok: false,
+      error: `Webセッション送信DOM処理で例外が発生しました: ${err instanceof Error ? err.message : String(err)}`,
+      initialCount: 0,
+      initialLastText: '',
+    };
+  }
 }
 
 /**
@@ -436,6 +480,7 @@ export function runDomReadWebSessionState(
   initialCount: number,
   initialLastText: string
 ): WebSessionPollState {
+  try {
   const isJsdom = typeof navigator !== 'undefined' && /jsdom/i.test(navigator.userAgent || '');
 
   const href = window.location.href.toLowerCase();
@@ -802,6 +847,19 @@ export function runDomReadWebSessionState(
     responseCount,
     debugInfo,
   };
+  } catch (err) {
+    return {
+      ok: false,
+      error: `Webセッション応答読取DOM処理で例外が発生しました: ${err instanceof Error ? err.message : String(err)}`,
+      responseText: '',
+      hasCompleteJson: false,
+      hasScriptKeys: false,
+      isGenerating: false,
+      isThinking: false,
+      hasCompletionUi: false,
+      responseCount: 0,
+    };
+  }
 }
 
 /**
