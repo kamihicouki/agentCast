@@ -23,6 +23,10 @@ export interface WebSessionSubmitResult {
   error?: string;
   initialCount: number;
   initialLastText: string;
+  /** How the prompt was dispatched ('button' click vs 'enter' key fallback). */
+  submitMethod?: 'button' | 'enter';
+  /** True if post-submit DOM or URL change confirmed that the prompt was actually sent. */
+  submitVerified?: boolean;
 }
 
 export interface WebSessionPollState {
@@ -31,8 +35,12 @@ export interface WebSessionPollState {
   responseText: string;
   hasCompleteJson: boolean;
   isGenerating: boolean;
+  /** True when a reasoning/thinking block is active before final answer text starts streaming. */
+  isThinking?: boolean;
   hasCompletionUi: boolean;
   responseCount: number;
+  /** Compact diagnostic snapshot for actionable timeout error messages. */
+  debugInfo?: string;
 }
 
 export interface GeminiNotebookCurrentChatResult {
@@ -105,6 +113,21 @@ export async function runDomSubmitPromptInWebSession(
   const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
   const isJsdom = typeof navigator !== 'undefined' && /jsdom/i.test(navigator.userAgent || '');
   const d = (ms: number) => (isJsdom ? Math.min(ms, 15) : ms);
+  const providerName = provider === 'chatgpt' ? 'ChatGPT' : 'Gemini';
+
+  const isVisible = (el: Element | null): el is HTMLElement => {
+    if (!(el instanceof HTMLElement)) return false;
+    if (el.getAttribute('aria-hidden') === 'true') return false;
+    const style = window.getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
+      return false;
+    }
+    if (!isJsdom) {
+      const rect = el.getBoundingClientRect();
+      if (rect.width === 0 && rect.height === 0) return false;
+    }
+    return true;
+  };
 
   // Detect sign-in state
   const href = window.location.href.toLowerCase();
@@ -115,7 +138,7 @@ export async function runDomSubmitPromptInWebSession(
   ) {
     return {
       ok: false,
-      error: `${provider === 'chatgpt' ? 'ChatGPT' : 'Gemini'} にブラウザでログインしてから再実行してください。`,
+      error: `${providerName} にブラウザでログインしてから再実行してください。`,
       initialCount: 0,
       initialLastText: '',
     };
@@ -134,12 +157,20 @@ export async function runDomSubmitPromptInWebSession(
 
   let composer: HTMLElement | null = null;
   for (let i = 0; i < 25; i++) {
+    let fallbackHidden: HTMLElement | null = null;
     for (const sel of inputSelectors) {
-      const el = document.querySelector<HTMLElement>(sel);
-      if (el) {
-        composer = el;
-        break;
+      const els = Array.from(document.querySelectorAll<HTMLElement>(sel));
+      for (const el of els) {
+        if (isVisible(el)) {
+          composer = el;
+          break;
+        }
+        if (!fallbackHidden) fallbackHidden = el;
       }
+      if (composer) break;
+    }
+    if (!composer && fallbackHidden && i >= 4) {
+      composer = fallbackHidden;
     }
     if (composer) break;
     await wait(d(400));
@@ -148,7 +179,7 @@ export async function runDomSubmitPromptInWebSession(
   if (!composer) {
     return {
       ok: false,
-      error: `${provider === 'chatgpt' ? 'ChatGPT' : 'Gemini'} の入力欄が見つかりませんでした（ログイン状態をご確認ください）。`,
+      error: `${providerName} の入力欄が見つかりませんでした（ログイン状態をご確認ください）。`,
       initialCount: 0,
       initialLastText: '',
     };
@@ -158,6 +189,10 @@ export async function runDomSubmitPromptInWebSession(
     provider === 'chatgpt'
       ? '[data-message-author-role="assistant"]'
       : 'model-response, message-content, .model-response-text';
+  const userTurnSelector =
+    provider === 'chatgpt'
+      ? '[data-message-author-role="user"]'
+      : 'user-query, .query-text, [data-test-id*="user-query"]';
 
   const existingNodes = Array.from(document.querySelectorAll<HTMLElement>(containerSelector));
   const initialCount = existingNodes.length;
@@ -165,59 +200,219 @@ export async function runDomSubmitPromptInWebSession(
     existingNodes.length > 0
       ? (existingNodes[existingNodes.length - 1]?.textContent || '').trim().slice(0, 400)
       : '';
+  const initialUserCount = document.querySelectorAll(userTurnSelector).length;
+  const initialUrl = window.location.href;
 
-  composer.focus();
-  if (composer instanceof HTMLTextAreaElement) {
-    composer.value = promptText;
-    composer.dispatchEvent(new Event('input', { bubbles: true }));
+  const getComposerLength = (el: HTMLElement): number => {
+    if (el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement) {
+      return el.value.trim().length;
+    }
+    return (el.textContent || '').trim().length;
+  };
+
+  const setComposerText = (el: HTMLElement, text: string) => {
+    el.focus();
+    if (el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement) {
+      const proto =
+        el instanceof HTMLTextAreaElement
+          ? HTMLTextAreaElement.prototype
+          : HTMLInputElement.prototype;
+      const nativeSetter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+      if (nativeSetter) {
+        nativeSetter.call(el, text);
+      } else {
+        el.value = text;
+      }
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+      return;
+    }
+
+    // Contenteditable (Quill / ProseMirror / Angular rich-textarea):
+    // 1. Try execCommand('insertText') first so Angular/Quill internal models & change detection update natively.
+    const expectedMinLen = Math.max(1, Math.floor(text.trim().length * 0.8));
+    let insertedViaExec = false;
+    try {
+      const sel = window.getSelection();
+      if (sel) {
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+      if (typeof document.execCommand === 'function') {
+        document.execCommand('delete', false);
+        const okExec = document.execCommand('insertText', false, text);
+        if (okExec && getComposerLength(el) >= expectedMinLen) {
+          insertedViaExec = true;
+        }
+      }
+    } catch {
+      // Fall back to direct DOM insertion below
+    }
+
+    if (!insertedViaExec) {
+      el.innerHTML = '';
+      const p = document.createElement('p');
+      p.textContent = text;
+      el.appendChild(p);
+    }
+
+    try {
+      el.dispatchEvent(
+        new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text })
+      );
+    } catch {
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  };
+
+  const findEnabledSendButton = (): HTMLButtonElement | null => {
+    const sendSelectors =
+      provider === 'chatgpt'
+        ? [
+            'button[data-testid="send-button"]',
+            'button[aria-label*="Send" i]',
+            'button[aria-label*="送信"]',
+          ]
+        : [
+            'button.send-button',
+            'button[aria-label*="プロンプトを送信"]',
+            'button[aria-label*="Send message" i]',
+            'button[aria-label*="Send" i]',
+            'button[aria-label*="送信"]',
+            'button[mattooltip*="送信"]',
+            'button[data-test-id*="send"]',
+            'button.submit',
+          ];
+
+    const isEnabledBtn = (btn: HTMLButtonElement): boolean => {
+      if (btn.disabled) return false;
+      if (btn.getAttribute('aria-disabled') === 'true') return false;
+      if (btn.classList.contains('disabled')) return false;
+      return isVisible(btn);
+    };
+
+    for (const sel of sendSelectors) {
+      const btns = Array.from(document.querySelectorAll<HTMLButtonElement>(sel));
+      for (const btn of btns) {
+        if (isEnabledBtn(btn)) return btn;
+      }
+    }
+
+    // Fallback: locate visible button containing a Material/Google Symbols "send" icon
+    if (provider === 'gemini') {
+      const buttons = Array.from(document.querySelectorAll<HTMLButtonElement>('button'));
+      for (const btn of buttons) {
+        if (!isEnabledBtn(btn)) continue;
+        const icon = btn.querySelector('mat-icon, .mat-icon, .google-symbols');
+        const iconTxt = (icon?.textContent || '').trim().toLowerCase();
+        if (iconTxt === 'send' || iconTxt === 'arrow_upward') {
+          return btn;
+        }
+      }
+    }
+    return null;
+  };
+
+  const hasStopButtonVisible = (): boolean => {
+    const stopSel =
+      provider === 'chatgpt'
+        ? 'button[data-testid="stop-button"], button[aria-label*="Stop" i], button[aria-label*="停止"]'
+        : 'button[aria-label*="停止"], button[aria-label*="Stop" i], button.send-button.stop, .stop-button, .stop-icon';
+    return Array.from(document.querySelectorAll(stopSel)).some((el) => isVisible(el));
+  };
+
+  const checkSubmitDispatched = (submittedLen: number): boolean => {
+    if (window.location.href !== initialUrl) return true;
+    if (document.querySelectorAll(userTurnSelector).length > initialUserCount) return true;
+    if (document.querySelectorAll(containerSelector).length > initialCount) return true;
+    if (hasStopButtonVisible()) return true;
+    const currentLen = getComposerLength(composer!);
+    if (submittedLen > 0 && currentLen <= Math.floor(submittedLen * 0.25)) return true;
+    return false;
+  };
+
+  setComposerText(composer, promptText);
+  const submittedLen = getComposerLength(composer);
+
+  // Wait up to 4s for Angular/Quill/React change detection to enable the Send button
+  let sendBtn: HTMLButtonElement | null = null;
+  for (let i = 0; i < 16; i++) {
+    await wait(d(250));
+    sendBtn = findEnabledSendButton();
+    if (sendBtn) break;
+  }
+
+  let submitMethod: 'button' | 'enter' = 'enter';
+  if (sendBtn) {
+    submitMethod = 'button';
+    sendBtn.click();
   } else {
-    // ProseMirror / Quill contenteditable composer
-    composer.innerHTML = '';
-    const p = document.createElement('p');
-    p.textContent = promptText;
-    composer.appendChild(p);
+    composer.focus();
     composer.dispatchEvent(
-      new InputEvent('input', { bubbles: true, inputType: 'insertText', data: promptText })
+      new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true })
+    );
+    composer.dispatchEvent(
+      new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true })
     );
   }
 
-  await wait(d(500));
-
-  const sendSelectors =
-    provider === 'chatgpt'
-      ? [
-          'button[data-testid="send-button"]',
-          'button[aria-label*="Send"]',
-          'button[aria-label*="送信"]',
-        ]
-      : [
-          'button.send-button',
-          'button[aria-label*="Send"]',
-          'button[aria-label*="送信"]',
-          'button[mattooltip*="送信"]',
-        ];
-
-  let sendBtn: HTMLButtonElement | null = null;
-  for (const sel of sendSelectors) {
-    const btn = document.querySelector<HTMLButtonElement>(sel);
-    if (btn && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true') {
-      sendBtn = btn;
+  // Verify dispatch for up to 2.5s; if still unverified, retry once with button or Enter
+  let submitVerified = false;
+  for (let i = 0; i < 10; i++) {
+    await wait(d(250));
+    if (checkSubmitDispatched(submittedLen)) {
+      submitVerified = true;
       break;
     }
   }
 
-  if (sendBtn) {
-    sendBtn.click();
-  } else {
-    composer.dispatchEvent(
-      new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true })
-    );
+  if (!submitVerified) {
+    const retryBtn = findEnabledSendButton();
+    if (retryBtn) {
+      submitMethod = 'button';
+      retryBtn.click();
+    } else {
+      composer.focus();
+      composer.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key: 'Enter',
+          code: 'Enter',
+          keyCode: 13,
+          ctrlKey: provider === 'gemini',
+          bubbles: true,
+        })
+      );
+    }
+    for (let i = 0; i < 6; i++) {
+      await wait(d(250));
+      if (checkSubmitDispatched(submittedLen)) {
+        submitVerified = true;
+        break;
+      }
+    }
+  }
+
+  // If no send button was ever found AND no DOM/URL dispatch signal appeared, fail fast instead of hanging 90s
+  if (submitMethod === 'enter' && !submitVerified) {
+    return {
+      ok: false,
+      error: `${providerName} の送信ボタンが見つからず、プロンプトを送信できませんでした（UI変更または入力未反映の可能性があります）。`,
+      initialCount,
+      initialLastText,
+      submitMethod,
+      submitVerified: false,
+    };
   }
 
   return {
     ok: true,
     initialCount,
     initialLastText,
+    submitMethod,
+    submitVerified,
   };
 }
 
@@ -560,13 +755,38 @@ export function runDomReadWebSessionState(
     }
   }
 
+  // Detect active thinking/reasoning block (e.g., Gemini model-thoughts) so polling does not time out while thinking
+  let isThinking = false;
+  if (provider === 'gemini') {
+    const thoughtNodes = Array.from(
+      document.querySelectorAll(
+        'model-thoughts, .thoughts-container, .thought-content, [data-test-id*="thought"], .thinking-container'
+      )
+    );
+    const hasVisibleThought = thoughtNodes.some((el) => {
+      const txt = (el.textContent || '').trim();
+      return txt.length > 0 && isVisible(el);
+    });
+    if (hasVisibleThought && !bestText && !hasCompletionUi) {
+      isThinking = true;
+      isGenerating = true;
+    }
+  }
+  if (!isThinking && isGenerating && !bestText) {
+    isThinking = true;
+  }
+
+  const debugInfo = `url=${window.location.pathname} count=${responseCount} gen=${isGenerating} think=${isThinking} ui=${hasCompletionUi}`;
+
   return {
     ok: true,
     responseText: bestText,
     hasCompleteJson: bestComplete,
     isGenerating,
+    isThinking,
     hasCompletionUi,
     responseCount,
+    debugInfo,
   };
 }
 
@@ -1958,19 +2178,23 @@ export async function runPromptViaWebSession(
 
     // Poll from the Service Worker (immune to background-tab setTimeout throttling and long-pending executeScript)
     const POLL_INTERVAL_MS = 1500;
-    const TOTAL_TIMEOUT_MS = 240_000;
+    const TOTAL_TIMEOUT_MS = 360_000;
     const NO_RESPONSE_TIMEOUT_MS = 90_000;
+    const THINKING_NO_TEXT_TIMEOUT_MS = 240_000;
 
     const startTime = Date.now();
     let lastText = '';
     let stablePolls = 0;
     let consecutiveScriptErrors = 0;
     let responseText = '';
+    let everSawGeneratingOrThinking = false;
+    let lastDebugInfo = '';
 
     while (Date.now() - startTime < TOTAL_TIMEOUT_MS) {
       await sleep(POLL_INTERVAL_MS);
 
-      const elapsedSec = Math.round((Date.now() - startTime) / 1000);
+      const elapsedMs = Date.now() - startTime;
+      const elapsedSec = Math.round(elapsedMs / 1000);
       const tabInfo = await chrome.tabs.get(tab.id).catch(() => null);
       if (!tabInfo) {
         throw new Error('Webセッションのタブが閉じられたため生成を中断しました。');
@@ -1996,15 +2220,38 @@ export async function runPromptViaWebSession(
       }
 
       if (!pollState) continue;
+      if (pollState.debugInfo) lastDebugInfo = pollState.debugInfo;
       if (!pollState.ok) {
         throw new Error(pollState.error || 'Webセッション経由での生成に失敗しました。');
       }
 
+      if (pollState.isGenerating || pollState.isThinking) {
+        everSawGeneratingOrThinking = true;
+      }
+
       const txt = pollState.responseText;
       if (!txt) {
-        options?.onProgress?.(`応答待機中 (${elapsedSec}秒)`);
-        if (Date.now() - startTime >= NO_RESPONSE_TIMEOUT_MS) {
-          throw new Error('Webセッションからの応答が開始されませんでした（タイムアウト）。');
+        const activelyThinking = Boolean(pollState.isGenerating || pollState.isThinking);
+        options?.onProgress?.(
+          activelyThinking
+            ? `思考・応答準備中 (${elapsedSec}秒)`
+            : `応答待機中 (${elapsedSec}秒)`
+        );
+        const noTextLimitMs =
+          activelyThinking || everSawGeneratingOrThinking
+            ? THINKING_NO_TEXT_TIMEOUT_MS
+            : NO_RESPONSE_TIMEOUT_MS;
+        if (elapsedMs >= noTextLimitMs) {
+          const diag = [
+            `method=${submitPayload.submitMethod ?? 'unknown'}`,
+            `verified=${String(submitPayload.submitVerified ?? false)}`,
+            lastDebugInfo,
+          ]
+            .filter(Boolean)
+            .join(', ');
+          throw new Error(
+            `Webセッションからの応答が開始されませんでした（タイムアウト${diag ? ` / ${diag}` : ''}）。`
+          );
         }
         continue;
       }

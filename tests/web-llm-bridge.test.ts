@@ -153,4 +153,90 @@ describe('Web session DOM submit & state reader (Gemini / ChatGPT)', () => {
     expect(state.ok).toBe(true);
     expect(state.hasCompleteJson).toBe(true);
   });
+
+  it('waits for an initially-disabled send button to become enabled and verifies dispatch when composer clears', async () => {
+    let clicked = false;
+    document.body.innerHTML = `
+      <main>
+        <rich-textarea>
+          <div class="ql-editor" contenteditable="true" role="textbox"></div>
+        </rich-textarea>
+        <button class="send-button" aria-label="プロンプトを送信" disabled>Send</button>
+      </main>
+    `;
+    const editor = document.querySelector<HTMLElement>('.ql-editor')!;
+    const btn = document.querySelector<HTMLButtonElement>('button.send-button')!;
+    editor.addEventListener('input', () => {
+      setTimeout(() => {
+        btn.disabled = false;
+      }, 20);
+    });
+    btn.addEventListener('click', () => {
+      clicked = true;
+      editor.innerHTML = '';
+    });
+
+    const res = await runDomSubmitPromptInWebSession('gemini', '遅延有効化テストプロンプト');
+    expect(res.ok).toBe(true);
+    expect(clicked).toBe(true);
+    expect(res.submitMethod).toBe('button');
+    expect(res.submitVerified).toBe(true);
+  });
+
+  it('falls back to a visible button containing a Material send icon when class/aria-label changes', async () => {
+    let clicked = false;
+    document.body.innerHTML = `
+      <main>
+        <div contenteditable="true" role="textbox"></div>
+        <button type="button"><mat-icon>send</mat-icon></button>
+      </main>
+    `;
+    const btn = document.querySelector<HTMLButtonElement>('button')!;
+    btn.addEventListener('click', () => {
+      clicked = true;
+      const uq = document.createElement('user-query');
+      uq.textContent = 'アイコンボタン送信テスト';
+      document.querySelector('main')!.appendChild(uq);
+    });
+
+    const res = await runDomSubmitPromptInWebSession('gemini', 'アイコンボタン送信テスト');
+    expect(res.ok).toBe(true);
+    expect(clicked).toBe(true);
+    expect(res.submitMethod).toBe('button');
+    expect(res.submitVerified).toBe(true);
+  });
+
+  it('fails fast instead of hanging 90s when no send button exists and Enter does not dispatch', async () => {
+    document.body.innerHTML = `
+      <main>
+        <div class="ql-editor" contenteditable="true" role="textbox"></div>
+      </main>
+    `;
+
+    const res = await runDomSubmitPromptInWebSession('gemini', '送信ボタン不在テスト');
+    expect(res.ok).toBe(false);
+    expect(res.submitMethod).toBe('enter');
+    expect(res.submitVerified).toBe(false);
+    expect(res.error).toContain('送信ボタンが見つからず');
+  });
+
+  it('reports isThinking and isGenerating while Gemini model-thoughts is active with empty answer text', () => {
+    document.body.innerHTML = `
+      <main>
+        <user-query>60分番組の台本を作成してください</user-query>
+        <model-response>
+          <model-thoughts>
+            <div class="thought-content">16ソースから構成とチャプターを設計しています...</div>
+          </model-thoughts>
+        </model-response>
+      </main>
+    `;
+
+    const state = runDomReadWebSessionState('gemini', 0, '');
+    expect(state.ok).toBe(true);
+    expect(state.responseText).toBe('');
+    expect(state.isThinking).toBe(true);
+    expect(state.isGenerating).toBe(true);
+    expect(state.debugInfo).toContain('think=true');
+  });
 });
