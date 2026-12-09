@@ -276,4 +276,28 @@ describe('Web session DOM submit & state reader (Gemini / ChatGPT)', () => {
       parseGeneratedScriptJson('{"status":"ok","note":"no chapters here"}', [], DEFAULT_SETTINGS)
     ).toThrow(/keys: status, note/);
   });
+
+  it('inserts multi-line prompts as separate <p> elements without triggering premature Enter submit', async () => {
+    let clickedText = '';
+    document.body.innerHTML = `
+      <main>
+        <rich-textarea>
+          <div class="ql-editor" contenteditable="true" role="textbox"></div>
+        </rich-textarea>
+        <button class="send-button" aria-label="プロンプトを送信">Send</button>
+      </main>
+    `;
+    const editor = document.querySelector<HTMLElement>('.ql-editor')!;
+    const btn = document.querySelector<HTMLButtonElement>('button.send-button')!;
+    btn.addEventListener('click', () => {
+      clickedText = Array.from(editor.querySelectorAll('p')).map((p) => p.textContent).join('\n');
+      editor.replaceChildren();
+    });
+
+    const multi = '1行目のシステム指示\n2行目のルール\n\n4行目のデータ';
+    const res = await runDomSubmitPromptInWebSession('gemini', multi);
+    expect(res.ok).toBe(true);
+    expect(res.submitVerified).toBe(true);
+    expect(clickedText).toBe(multi);
+  });
 });
