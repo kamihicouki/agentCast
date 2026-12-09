@@ -234,73 +234,31 @@ export async function runDomSubmitPromptInWebSession(
     }
 
     // Contenteditable (Quill / ProseMirror / Angular rich-textarea):
-    // 1. Try execCommand('insertText') first so Angular/Quill internal models & change detection update natively.
-    const expectedMinLen = Math.max(1, Math.floor(text.trim().length * 0.8));
-    let insertedViaExec = false;
-    try {
-      const sel = window.getSelection();
-      if (sel) {
-        const range = document.createRange();
-        range.selectNodeContents(el);
-        sel.removeAllRanges();
-        sel.addRange(range);
-      }
-      if (typeof document.execCommand === 'function') {
-        document.execCommand('delete', false);
-        const okExec = document.execCommand('insertText', false, text);
-        if (okExec && getComposerLength(el) >= expectedMinLen) {
-          insertedViaExec = true;
-        }
-      }
-    } catch {
-      // Fall back to direct DOM insertion below
-    }
-
-    if (!insertedViaExec) {
-      // Clear without innerHTML (gemini.google.com enforces Trusted Types and throws on innerHTML = '')
-      if (typeof el.replaceChildren === 'function') {
-        el.replaceChildren();
+    // Do NOT use execCommand('insertText') with multi-line prompts on Gemini/Quill because '
+' can trigger
+    // Enter-to-send after line 1. Build Trusted-Types-safe <p> nodes per line via replaceChildren() so Quill's
+    // MutationObserver ingests the full prompt cleanly without premature submission.
+    const lines = text.split(/\r?\n/);
+    const frag = document.createDocumentFragment();
+    for (const line of lines) {
+      const p = document.createElement('p');
+      if (line.length === 0) {
+        p.appendChild(document.createElement('br'));
       } else {
-        el.textContent = '';
+        p.textContent = line;
       }
-
-      // 2. Try synthetic ClipboardEvent('paste') for Quill/ProseMirror in background tabs
-      let insertedViaPaste = false;
-      try {
-        if (typeof DataTransfer !== 'undefined' && typeof ClipboardEvent !== 'undefined') {
-          const dt = new DataTransfer();
-          dt.setData('text/plain', text);
-          el.dispatchEvent(
-            new ClipboardEvent('paste', {
-              clipboardData: dt,
-              bubbles: true,
-              cancelable: true,
-            })
-          );
-          if (getComposerLength(el) >= expectedMinLen) {
-            insertedViaPaste = true;
-          }
-        }
-      } catch {
-        // Fall back to direct DOM node insertion below
-      }
-
-      // 3. Fallback: direct DOM <p> insertion (Trusted Types safe)
-      if (!insertedViaPaste) {
-        if (typeof el.replaceChildren === 'function') {
-          el.replaceChildren();
-        } else {
-          el.textContent = '';
-        }
-        const p = document.createElement('p');
-        p.textContent = text;
-        el.appendChild(p);
-      }
+      frag.appendChild(p);
+    }
+    if (typeof el.replaceChildren === 'function') {
+      el.replaceChildren(frag);
+    } else {
+      el.textContent = '';
+      el.appendChild(frag);
     }
 
     try {
       el.dispatchEvent(
-        new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text })
+        new InputEvent('input', { bubbles: true, inputType: 'insertFromPaste', data: null })
       );
     } catch {
       el.dispatchEvent(new Event('input', { bubbles: true }));
@@ -763,7 +721,7 @@ export function runDomReadWebSessionState(
         if (!isVisible(btn)) continue;
         const icon = btn.querySelector('mat-icon, .mat-icon, .google-symbols');
         const iconTxt = (icon?.textContent || '').trim().toLowerCase();
-        if (iconTxt === 'stop' || iconTxt === 'stop_circle' || iconTxt === 'square') {
+        if (iconTxt === 'stop' || iconTxt === 'stop_circle') {
           isGenerating = true;
           break;
         }
@@ -2366,6 +2324,13 @@ export async function runPromptViaWebSession(
           responseText = txt;
           break;
         }
+      }
+
+      // If the provider finished with plain prose (no JSON braces at all) and completion UI is visible, exit promptly
+      // instead of waiting out the full 360s total timeout.
+      if (!pollState.isGenerating && pollState.hasCompletionUi && !txt.includes('{') && stablePolls >= 4) {
+        responseText = txt;
+        break;
       }
     }
 
