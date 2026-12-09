@@ -49,6 +49,8 @@ import {
   shouldAttachVideoToXPost,
 } from '../../shared/publish-utils';
 import { parseZennRssXml } from '../../extractors/zenn';
+import { parseGoogleNewsRssXml } from '../../extractors/google-news-rss';
+import { getSearchableFocusTopics } from '../../shared/topic-utils';
 import { parseGenericRssOrAtomXml } from '../../extractors/custom-site';
 import {
   createDemoEpisode,
@@ -735,6 +737,31 @@ async function patrolSources(requestedSources?: SourceId[]): Promise<{
     }
   }
 
+  // 1b. Fast Google News RSS search for user's configured focus topics (zero tab overhead!)
+  if (targetSources.includes('google_news') && (await canReadPage('https://news.google.com/'))) {
+    const topicQueries = getSearchableFocusTopics(settings.focusTopics, 6);
+    if (topicQueries.length > 0) {
+      updateJobProgress(`関心トピック（${topicQueries.join('・')}）の最新ニュースを取得中...`);
+      await Promise.all(
+        topicQueries.map(async (topic) => {
+          try {
+            const rssUrl = `https://news.google.com/rss/search?q=${encodeURIComponent(topic)}&hl=ja&gl=JP&ceid=JP:ja`;
+            const rssRes = await fetch(rssUrl);
+            if (!rssRes.ok) return;
+            const xml = await rssRes.text();
+            const candidates = parseGoogleNewsRssXml(xml, topic, 3);
+            if (candidates.length > 0) {
+              const res = await ingestCandidates(candidates);
+              totalInserted += res.inserted;
+            }
+          } catch {
+            // Non-fatal: continue with regular patrol sources
+          }
+        })
+      );
+    }
+  }
+
   // 2. Controlled single background tab patrol grouped clearly as "agentCast 巡回中"
   const patrolTab = await chrome.tabs.create({ url: 'about:blank', active: false });
   const patrolTabId = patrolTab.id;
@@ -1079,7 +1106,7 @@ async function generateEpisodeFromItems(
   const isExplicit = Boolean(explicitItems && explicitItems.length > 0);
   const rawQueueItems = isExplicit
     ? explicitItems!
-    : await getUnreadQueue((settings.maxItemsPerPatrol || 24) + 16);
+    : await getUnreadQueue(Math.max(250, (settings.maxItemsPerPatrol || 24) * 8));
 
   if (rawQueueItems.length === 0) {
     throw new Error(
@@ -1093,6 +1120,7 @@ async function generateEpisodeFromItems(
     now,
     maxAgeHours: settings.radarWindowHours || 72,
     enforceFreshness: !isExplicit,
+    focusTopics: settings.focusTopics,
   });
 
   // Mark dropped stale/duplicate queue items so they don't clog future patrols
