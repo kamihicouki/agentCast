@@ -234,8 +234,7 @@ export async function runDomSubmitPromptInWebSession(
     }
 
     // Contenteditable (Quill / ProseMirror / Angular rich-textarea):
-    // Do NOT use execCommand('insertText') with multi-line prompts on Gemini/Quill because '
-' can trigger
+    // Do NOT use execCommand('insertText') with multi-line prompts on Gemini/Quill because newlines can trigger
     // Enter-to-send after line 1. Build Trusted-Types-safe <p> nodes per line via replaceChildren() so Quill's
     // MutationObserver ingests the full prompt cleanly without premature submission.
     const lines = text.split(/\r?\n/);
