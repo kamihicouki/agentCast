@@ -4,6 +4,8 @@ import {
   runDomReadWebSessionState,
   runDomSubmitPromptInWebSession,
 } from '../src/providers/personal-only/web-llm-bridge';
+import { parseGeneratedScriptJson } from '../src/providers/prompt-builder';
+import { DEFAULT_SETTINGS } from '../src/shared/types';
 
 const SAMPLE_SCRIPT_JSON = JSON.stringify(
   {
@@ -238,5 +240,40 @@ describe('Web session DOM submit & state reader (Gemini / ChatGPT)', () => {
     expect(state.isThinking).toBe(true);
     expect(state.isGenerating).toBe(true);
     expect(state.debugInfo).toContain('think=true');
+  });
+
+  it('ignores stray pre>code JSON outside model-response and reports hasScriptKeys accurately', () => {
+    document.body.innerHTML = `
+      <main>
+        <div class="sidebar-widget"><pre><code>{"unrelated": true}</code></pre></div>
+      </main>
+    `;
+    const emptyState = runDomReadWebSessionState('gemini', 0, '');
+    expect(emptyState.responseText).toBe('');
+    expect(emptyState.hasScriptKeys).toBe(false);
+
+    document.body.innerHTML = `
+      <main>
+        <model-response>
+          <message-content class="model-response-text">${SAMPLE_SCRIPT_JSON}</message-content>
+        </model-response>
+      </main>
+    `;
+    const scriptState = runDomReadWebSessionState('gemini', 0, '');
+    expect(scriptState.hasCompleteJson).toBe(true);
+    expect(scriptState.hasScriptKeys).toBe(true);
+  });
+
+  it('unwraps 1-level nested script JSON and includes diagnostic keys/preview when chapters are missing', () => {
+    const wrapped = JSON.stringify({
+      podcast: JSON.parse(SAMPLE_SCRIPT_JSON),
+    });
+    const parsed = parseGeneratedScriptJson(wrapped, [], DEFAULT_SETTINGS);
+    expect(parsed.title).toBe('テスト番組タイトル');
+    expect(parsed.chapters).toHaveLength(1);
+
+    expect(() =>
+      parseGeneratedScriptJson('{"status":"ok","note":"no chapters here"}', [], DEFAULT_SETTINGS)
+    ).toThrow(/keys: status, note/);
   });
 });

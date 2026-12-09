@@ -14,6 +14,8 @@ export const AGENTCAST_NOTEBOOK_NAME = 'agentcast';
 export interface WebSessionPromptOptions {
   /** When provider is 'gemini', ensure this notebook exists and add the generated chat to it. */
   notebookName?: string;
+  /** When true, fast-completion requires podcast script keys ("chapters"/"turns") in the JSON. */
+  requireScriptKeys?: boolean;
   /** Optional progress callback invoked from the Service Worker polling loop. */
   onProgress?: (detail: string) => void;
 }
@@ -34,6 +36,8 @@ export interface WebSessionPollState {
   error?: string;
   responseText: string;
   hasCompleteJson: boolean;
+  /** True when the parsed JSON contains expected podcast script keys ("chapters" or "turns"). */
+  hasScriptKeys?: boolean;
   isGenerating: boolean;
   /** True when a reasoning/thinking block is active before final answer text starts streaming. */
   isThinking?: boolean;
@@ -621,16 +625,18 @@ export function runDomReadWebSessionState(
       pushCandidate(extractCleanText(mr));
     }
 
-    // Fallback scan for Gemini layouts without <model-response> wrapper
-    const fallbackNodes = Array.from(
-      document.querySelectorAll(
-        'message-content, .model-response-text, structured-content-container, response-container, pre code'
-      )
-    );
-    for (let i = fallbackNodes.length - 1; i >= 0; i--) {
-      const node = fallbackNodes[i];
-      if (node.closest(skipInsideSelector)) continue;
-      pushCandidate(extractCleanText(node));
+    // Fallback scan only when <model-response> wrapper is absent (avoid picking stray <pre><code> elsewhere on the page)
+    if (modelResponses.length === 0) {
+      const fallbackNodes = Array.from(
+        document.querySelectorAll(
+          'message-content, .model-response-text, structured-content-container, response-container'
+        )
+      );
+      for (let i = fallbackNodes.length - 1; i >= 0; i--) {
+        const node = fallbackNodes[i];
+        if (node.closest(skipInsideSelector)) continue;
+        pushCandidate(extractCleanText(node));
+      }
     }
   }
 
@@ -653,6 +659,7 @@ export function runDomReadWebSessionState(
   // 4) Latest non-empty response text
   let bestText = '';
   let bestComplete = false;
+  let bestHasScriptKeys = false;
   let bestScore = -1;
 
   for (const txt of filteredCandidates) {
@@ -671,6 +678,7 @@ export function runDomReadWebSessionState(
       bestScore = score;
       bestText = txt;
       bestComplete = info.complete;
+      bestHasScriptKeys = info.hasScriptKeys;
     }
   }
 
@@ -787,6 +795,7 @@ export function runDomReadWebSessionState(
     ok: true,
     responseText: bestText,
     hasCompleteJson: bestComplete,
+    hasScriptKeys: bestHasScriptKeys,
     isGenerating,
     isThinking,
     hasCompletionUi,
@@ -2274,8 +2283,11 @@ export async function runPromptViaWebSession(
           : `応答確認中 ${txt.length.toLocaleString()}文字 (${elapsedSec}秒)`
       );
 
-      // Fast completion: valid balanced JSON + generation finished
-      if (pollState.hasCompleteJson && !pollState.isGenerating) {
+      const meetsJsonRequirement =
+        pollState.hasCompleteJson && (!options?.requireScriptKeys || Boolean(pollState.hasScriptKeys));
+
+      // Fast completion: valid balanced JSON (with required script keys when requested) + generation finished
+      if (meetsJsonRequirement && !pollState.isGenerating) {
         if ((pollState.hasCompletionUi && stablePolls >= 1) || stablePolls >= 2) {
           responseText = txt;
           break;
@@ -2283,15 +2295,16 @@ export async function runPromptViaWebSession(
       }
 
       // Guard against false-positive isGenerating selector when complete JSON has stabilized
-      if (pollState.hasCompleteJson && stablePolls >= 5) {
+      if (meetsJsonRequirement && stablePolls >= 5) {
         responseText = txt;
         break;
       }
 
-      // Fallback when response is not strict JSON (e.g. minor syntax quirk) but has stabilized after generation stopped.
-      // Require completion UI (3 polls / ~4.5s) or a longer quiet period (12 polls / ~18s) to avoid cutting off large streaming scripts mid-pause.
+      // Fallback when response is not strict JSON (e.g. minor syntax quirk) or lacks expected keys after generation stopped.
+      // Require completion UI (6 polls / ~9s when script keys are missing, else 3 polls / ~4.5s) or a longer quiet period (12 polls / ~18s).
       if (!pollState.isGenerating && txt.includes('{') && txt.includes('}')) {
-        if ((pollState.hasCompletionUi && stablePolls >= 3) || stablePolls >= 12) {
+        const minUiPolls = options?.requireScriptKeys && !pollState.hasScriptKeys ? 6 : 3;
+        if ((pollState.hasCompletionUi && stablePolls >= minUiPolls) || stablePolls >= 12) {
           responseText = txt;
           break;
         }
@@ -2389,6 +2402,7 @@ export async function generateScriptViaWebSession(
   const prompt = buildPodcastScriptPrompt(items, settings, promptOpts);
   const responseText = await runPromptViaWebSession(provider, prompt, {
     ...(provider === 'gemini' ? { notebookName: AGENTCAST_NOTEBOOK_NAME } : {}),
+    requireScriptKeys: true,
     onProgress,
   });
   return parseGeneratedScriptJson(responseText, items, settings);

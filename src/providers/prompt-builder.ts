@@ -274,8 +274,58 @@ export function parseGeneratedScriptJson(
     throw new Error(`AIから返された台本JSONの解析に失敗しました（再試行してください）: ${detail}`);
   }
 
+  // Tolerate 1-level wrapper objects (e.g. { podcast: { title, chapters } } or { script: { ... } })
+  // or a top-level turns array when the model omits the outer chapters wrapper.
+  if (parsed && (!Array.isArray(parsed.chapters) || parsed.chapters.length === 0)) {
+    const rec = parsed as unknown as Record<string, unknown>;
+    const wrapperKeys = ['podcast', 'script', 'episode', 'data', 'result', 'output', 'response'];
+    for (const k of wrapperKeys) {
+      const inner = rec[k];
+      if (inner && typeof inner === 'object' && !Array.isArray(inner)) {
+        const innerRec = inner as Record<string, unknown>;
+        if (Array.isArray(innerRec.chapters) && innerRec.chapters.length > 0) {
+          parsed = {
+            title:
+              typeof innerRec.title === 'string'
+                ? innerRec.title
+                : typeof rec.title === 'string'
+                  ? rec.title
+                  : '',
+            subtitle:
+              typeof innerRec.subtitle === 'string'
+                ? innerRec.subtitle
+                : typeof rec.subtitle === 'string'
+                  ? rec.subtitle
+                  : '',
+            chapters: innerRec.chapters as RawGeneratedScript['chapters'],
+          };
+          break;
+        }
+      }
+    }
+    if ((!Array.isArray(parsed.chapters) || parsed.chapters.length === 0) && Array.isArray(rec.turns) && rec.turns.length > 0) {
+      parsed = {
+        title: typeof rec.title === 'string' ? rec.title : '',
+        subtitle: typeof rec.subtitle === 'string' ? rec.subtitle : '',
+        chapters: [
+          {
+            title: typeof rec.title === 'string' && rec.title.trim() ? rec.title.trim() : 'ダイジェスト',
+            summary: typeof rec.subtitle === 'string' ? rec.subtitle : '',
+            sourceIds: Array.isArray(rec.sourceIds) ? (rec.sourceIds as string[]) : [],
+            turns: rec.turns as RawGeneratedScript['chapters'][number]['turns'],
+          },
+        ],
+      };
+    }
+  }
+
   if (!parsed || !Array.isArray(parsed.chapters) || parsed.chapters.length === 0) {
-    throw new Error('生成された台本JSONに chapters が含まれていません。');
+    const keys =
+      parsed && typeof parsed === 'object' ? Object.keys(parsed).slice(0, 8).join(', ') || '(empty)' : 'none';
+    const preview = rawText.replace(/\s+/g, ' ').trim().slice(0, 120);
+    throw new Error(
+      `生成された台本JSONに chapters が含まれていません（keys: ${keys}${preview ? ` / preview: ${preview}` : ''}）。`
+    );
   }
 
   const itemMap = new Map(sourceItems.map((i) => [i.id, i]));
