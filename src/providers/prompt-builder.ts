@@ -8,6 +8,7 @@ import type {
 } from '../shared/types';
 import { SOURCE_META } from '../shared/types';
 import { parseJsonObjectWithRepair } from './json-repair';
+import { matchFocusTopics, parseFocusTopics } from '../shared/topic-utils';
 
 export interface RawGeneratedScript {
   title: string;
@@ -66,7 +67,7 @@ function formatJstTimestamp(ms: number): string {
 export function filterFreshAndUniqueItems(
   items: FeedItem[],
   recentTopics: RecentTopicDigest[],
-  opts: { now?: number; maxAgeHours?: number; enforceFreshness?: boolean } = {}
+  opts: { now?: number; maxAgeHours?: number; enforceFreshness?: boolean; focusTopics?: string } = {}
 ): { kept: FeedItem[]; droppedStaleIds: string[]; droppedDupIds: string[] } {
   const now = opts.now ?? Date.now();
   const maxAgeMs = (opts.maxAgeHours ?? 72) * 3_600_000;
@@ -111,7 +112,7 @@ export function filterFreshAndUniqueItems(
     kept.push(item);
   }
 
-  // Sort freshest first so top-28 serialization prioritizes newest info
+  // Sort freshest first within each tier
   kept.sort((a, b) => {
     const aRadar = a.url.startsWith('https://agentcast.local/') ? 1 : 0;
     const bRadar = b.url.startsWith('https://agentcast.local/') ? 1 : 0;
@@ -120,6 +121,63 @@ export function filterFreshAndUniqueItems(
     const tb = Date.parse(b.publishedAt || b.capturedAt || '') || 0;
     return tb - ta;
   });
+
+  // When focusTopics are configured, promote matching items via round-robin across topics
+  // so every selected interest (e.g. 芸術, 教育, 人文知, AI, 開発トレンド) is represented in top items
+  // instead of being crowded out by high-frequency general news.
+  if (opts.focusTopics && kept.length > 1) {
+    const radarItems = kept.filter((i) => i.url.startsWith('https://agentcast.local/'));
+    const regularItems = kept.filter((i) => !i.url.startsWith('https://agentcast.local/'));
+
+    const buckets = new Map<string, FeedItem[]>();
+    const unmatched: FeedItem[] = [];
+    for (const item of regularItems) {
+      const haystack = `${item.title}
+${item.author}
+${item.content.slice(0, 800)}`;
+      const matched = matchFocusTopics(haystack, opts.focusTopics);
+      if (matched.length === 0) {
+        unmatched.push(item);
+      } else {
+        for (const tag of matched) {
+          let list = buckets.get(tag);
+          if (!list) {
+            list = [];
+            buckets.set(tag, list);
+          }
+          list.push(item);
+        }
+      }
+    }
+
+    if (buckets.size > 0) {
+      const picked: FeedItem[] = [];
+      const seenIds = new Set<string>();
+      const topicOrder = parseFocusTopics(opts.focusTopics).filter((t) => buckets.has(t));
+      const cursors = new Map<string, number>(topicOrder.map((t) => [t, 0]));
+
+      let progressed = true;
+      while (progressed) {
+        progressed = false;
+        for (const tag of topicOrder) {
+          const list = buckets.get(tag) || [];
+          let idx = cursors.get(tag) || 0;
+          while (idx < list.length && seenIds.has(list[idx].id)) {
+            idx++;
+          }
+          if (idx < list.length) {
+            picked.push(list[idx]);
+            seenIds.add(list[idx].id);
+            cursors.set(tag, idx + 1);
+            progressed = true;
+          }
+        }
+      }
+
+      kept.length = 0;
+      kept.push(...radarItems, ...picked, ...unmatched);
+    }
+  }
 
   // Safety valve: if everything in queue was older than maxAgeHours, keep the 5 newest non-duplicate items
   if (kept.length === 0 && items.length > 0) {
@@ -188,7 +246,12 @@ export function buildPodcastScriptPrompt(
       const dateLabel = Number.isFinite(pubTs)
         ? `${formatJstTimestamp(pubTs)}（${formatAgeJa(item.publishedAt, now)}${isCaptureFallback ? '・取得時刻' : ''}）`
         : '日時不明';
-      return `[ID: ${item.id}] (#${idx + 1} / ${sourceLabel} / 著者: ${item.author} / 日時: ${dateLabel})
+      const matchedTopics = matchFocusTopics(
+        `${item.title}\n${item.author}\n${bodySnippet}`,
+        settings.focusTopics
+      );
+      const topicTagLabel = matchedTopics.length > 0 ? ` / 一致トピック: ${matchedTopics.join(', ')}` : '';
+      return `[ID: ${item.id}] (#${idx + 1} / ${sourceLabel} / 著者: ${item.author} / 日時: ${dateLabel}${topicTagLabel})
 タイトル: ${item.title}
 URL: ${item.url}
 本文抜粋:
@@ -223,6 +286,7 @@ ${bodySnippet}`;
 - 重視する関心テーマ: ${settings.focusTopics}
 
 ## 番組構成ルール
+0. **関心トピックスの最優先採用とバランス配分（最重要）**：ユーザーが設定した関心テーマ（${settings.focusTopics || '全般'}）に該当するアイテム（特に「一致トピック:」ラベルが付いているアイテム）を**最優先で採用**してください。複数の関心トピックスが設定されている場合は、特定の1ジャンルや関心外の一般ニュースだけに偏らせず、候補が存在する各関心トピックからバランスよくチャプターを編成してください。関心テーマと無関係な一般ニュースは、余白がある場合のみ補足として扱ってください。
 1. **情報鮮度の確認（重要）**：各アイテムの「日時」および本文中の日付を確認し、現在日時（${formatJstTimestamp(now)}）に近い最新のニュース・リリース・動画を優先して取り上げてください。数日以上前の古い記事や過去の話題の単なる再掲は原則スキップし、どうしても触れる場合も最新ニュースの背景補足にとどめてください。
 2. **過去番組との重複回避と続報の扱い（重要）**：下部の「過去の番組で既に扱ったトピック」と同じニュース・同じ主張の繰り返しは**採用しないでください**。ただし、**同じニュースに対する新しい発表・続報・アップデート・バージョン更新・反響の変化など「前回からの差分」がある場合**は積極的に取り上げ、「以前お伝えした〇〇の続報ですが〜」のように前回からの変化点を明確に語ってください。
 3. 同じニュースや関連する話題（例：Yahoo!/Googleニュースの報道とXでの反応、ZennとNoteの類似技術テーマ、同一プロダクトの複数リリースノート）は分かりやすくチャプターに整理・統合し、多角的に紹介してください。
@@ -274,8 +338,58 @@ export function parseGeneratedScriptJson(
     throw new Error(`AIから返された台本JSONの解析に失敗しました（再試行してください）: ${detail}`);
   }
 
+  // Tolerate 1-level wrapper objects (e.g. { podcast: { title, chapters } } or { script: { ... } })
+  // or a top-level turns array when the model omits the outer chapters wrapper.
+  if (parsed && (!Array.isArray(parsed.chapters) || parsed.chapters.length === 0)) {
+    const rec = parsed as unknown as Record<string, unknown>;
+    const wrapperKeys = ['podcast', 'script', 'episode', 'data', 'result', 'output', 'response'];
+    for (const k of wrapperKeys) {
+      const inner = rec[k];
+      if (inner && typeof inner === 'object' && !Array.isArray(inner)) {
+        const innerRec = inner as Record<string, unknown>;
+        if (Array.isArray(innerRec.chapters) && innerRec.chapters.length > 0) {
+          parsed = {
+            title:
+              typeof innerRec.title === 'string'
+                ? innerRec.title
+                : typeof rec.title === 'string'
+                  ? rec.title
+                  : '',
+            subtitle:
+              typeof innerRec.subtitle === 'string'
+                ? innerRec.subtitle
+                : typeof rec.subtitle === 'string'
+                  ? rec.subtitle
+                  : '',
+            chapters: innerRec.chapters as RawGeneratedScript['chapters'],
+          };
+          break;
+        }
+      }
+    }
+    if ((!Array.isArray(parsed.chapters) || parsed.chapters.length === 0) && Array.isArray(rec.turns) && rec.turns.length > 0) {
+      parsed = {
+        title: typeof rec.title === 'string' ? rec.title : '',
+        subtitle: typeof rec.subtitle === 'string' ? rec.subtitle : '',
+        chapters: [
+          {
+            title: typeof rec.title === 'string' && rec.title.trim() ? rec.title.trim() : 'ダイジェスト',
+            summary: typeof rec.subtitle === 'string' ? rec.subtitle : '',
+            sourceIds: Array.isArray(rec.sourceIds) ? (rec.sourceIds as string[]) : [],
+            turns: rec.turns as RawGeneratedScript['chapters'][number]['turns'],
+          },
+        ],
+      };
+    }
+  }
+
   if (!parsed || !Array.isArray(parsed.chapters) || parsed.chapters.length === 0) {
-    throw new Error('生成された台本JSONに chapters が含まれていません。');
+    const keys =
+      parsed && typeof parsed === 'object' ? Object.keys(parsed).slice(0, 8).join(', ') || '(empty)' : 'none';
+    const preview = rawText.replace(/\s+/g, ' ').trim().slice(0, 120);
+    throw new Error(
+      `生成された台本JSONに chapters が含まれていません（keys: ${keys}${preview ? ` / preview: ${preview}` : ''}）。`
+    );
   }
 
   const itemMap = new Map(sourceItems.map((i) => [i.id, i]));

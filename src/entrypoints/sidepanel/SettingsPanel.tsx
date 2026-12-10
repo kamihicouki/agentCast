@@ -672,6 +672,22 @@ export function SettingsPanel({
             />
           </div>
           <div className="field-row">
+            <label className="field-label">追加先ポッドキャスト / 再生リスト</label>
+            <input
+              className="field-input"
+              placeholder="Agent Cast — テック＆AIニュース・ダイジェスト または PL..."
+              value={settings.publish.youtubePodcastName || ''}
+              onChange={(e) =>
+                void onPatchSettings({
+                  publish: { ...settings.publish, youtubePodcastName: e.target.value },
+                })
+              }
+            />
+            <p className="field-hint">
+              公開時にこの名前のポッドキャストまたは再生リスト (PL...) を自動で選択して追加します。
+            </p>
+          </div>
+          <div className="field-row">
             <label className="field-label">デフォルト公開範囲</label>
             <select
               className="field-select"
@@ -739,7 +755,7 @@ export function SettingsPanel({
             <label className="field-label">x 投稿時のリンク・動画</label>
             <select
               className="field-select"
-              value={settings.publish.xPostMediaMode || 'link_only'}
+              value={settings.publish.xPostMediaMode || 'reply_link_with_thumbnail'}
               onChange={(e) => {
                 const mode = e.target.value as XPostMediaMode;
                 const attachVideo = mode === 'link_and_video' || mode === 'video_only';
@@ -755,13 +771,16 @@ export function SettingsPanel({
                 });
               }}
             >
-              <option value="link_only">youtube リンクのみ（デフォルト・高速）</option>
+              <option value="reply_link_with_thumbnail">
+                2段階リプライ ＋ サムネイル画像（おすすめ・インプレッション対策）
+              </option>
+              <option value="link_only">youtube リンクのみ（高速）</option>
               <option value="link_and_video">youtube リンク ＋ mp4 動画も添付</option>
               <option value="video_only">mp4 動画のみ（youtube リンクなし）</option>
               <option value="text_only">テキストのみ（リンク・動画なし）</option>
             </select>
             <p className="field-hint">
-              yt → x 自動連携および x 単体投稿の両方に適用されます。youtube 公開済みならリンク添付のみで十分です。
+              2段階リプライでは親ポストに外部リンクを入れずサムネイル画像を添付し、直後のリプライへ youtube リンクを自動投稿します。
             </p>
           </div>
         </div>

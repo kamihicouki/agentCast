@@ -3,7 +3,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   buildXPostPayload,
   buildYouTubeMetadata,
+  extractYouTubePlaylistId,
+  isXTwoStepReplyMode,
   readBlobChunkAsBase64,
+  shouldAttachThumbnailToXPost,
   shouldAttachVideoToXPost,
   xWeightedLength,
 } from '../src/shared/publish-utils';
@@ -67,18 +70,21 @@ afterEach(() => {
 });
 
 describe('auto-publish payload & helpers', () => {
-  it('embeds YouTube URL into X post text without truncating the URL', () => {
+  it('embeds YouTube URL into X post text in link_only mode without truncating the URL', () => {
     const ep = makeEpisode();
     const ytUrl = 'https://youtu.be/dQw4w9WgXcQ';
-    const payload = buildXPostPayload(ep, { ...DEFAULT_PUBLISH_SETTINGS, xIncludeYouTubeUrl: true }, {
-      youtubeUrl: ytUrl,
-    });
+    const payload = buildXPostPayload(
+      ep,
+      { ...DEFAULT_PUBLISH_SETTINGS, xPostMediaMode: 'link_only', xIncludeYouTubeUrl: true },
+      { youtubeUrl: ytUrl }
+    );
 
     expect(payload.postText).toContain(`📺 ${ytUrl}`);
     expect(payload.postText.endsWith(ytUrl)).toBe(true);
     expect(payload.postText).toContain('#agentCast #AIラジオ');
     expect(xWeightedLength(payload.postText)).toBeLessThanOrEqual(280);
     expect(payload.threadReplyText).toContain(ytUrl);
+    expect(payload.replyText).toBe('');
   });
 
   it('always preserves configured X hashtags even when title and subtitle are long', () => {
@@ -89,7 +95,12 @@ describe('auto-publish payload & helpers', () => {
     const ytUrl = 'https://youtu.be/dQw4w9WgXcQ';
     const payload = buildXPostPayload(
       ep,
-      { ...DEFAULT_PUBLISH_SETTINGS, xHashtags: '#agentCast #AIラジオ', xIncludeYouTubeUrl: true },
+      {
+        ...DEFAULT_PUBLISH_SETTINGS,
+        xPostMediaMode: 'link_only',
+        xHashtags: '#agentCast #AIラジオ',
+        xIncludeYouTubeUrl: true,
+      },
       { youtubeUrl: ytUrl }
     );
 
@@ -148,21 +159,79 @@ describe('auto-publish payload & helpers', () => {
 
   it('omits YouTube URL from X post text when xIncludeYouTubeUrl is false', () => {
     const ep = makeEpisode({ publishedYouTubeUrl: 'https://youtu.be/dQw4w9WgXcQ' });
-    const payload = buildXPostPayload(ep, { ...DEFAULT_PUBLISH_SETTINGS, xIncludeYouTubeUrl: false });
+    const payload = buildXPostPayload(ep, {
+      ...DEFAULT_PUBLISH_SETTINGS,
+      xPostMediaMode: 'link_only',
+      xIncludeYouTubeUrl: false,
+    });
 
     expect(payload.postText).not.toContain('youtu.be');
   });
 
-  it('defaults xPostMediaMode to link_only and supports all 4 unified X media modes', () => {
-    expect(DEFAULT_PUBLISH_SETTINGS.xPostMediaMode).toBe('link_only');
+  it('builds two-step X payload without YouTube URL in parent post and places link in replyText', () => {
+    const ep = makeEpisode({
+      title: '非常に長いタイトルでもハッシュタグと誘導文が維持されるか検証する長文エピソードタイトルテスト',
+      publishedYouTubeUrl: 'https://youtu.be/TwoStep1234',
+    });
+    const withUrl = buildXPostPayload(ep, {
+      ...DEFAULT_PUBLISH_SETTINGS,
+      xPostMediaMode: 'reply_link_with_thumbnail',
+      xHashtags: '#agentCast #AIラジオ',
+    });
+
+    expect(withUrl.postText).not.toContain('youtu.be');
+    expect(withUrl.postText).toContain('本編リンクはリプ欄へ');
+    expect(withUrl.postText).toContain('#agentCast #AIラジオ');
+    expect(xWeightedLength(withUrl.postText)).toBeLessThanOrEqual(280);
+    expect(withUrl.replyText).toContain('https://youtu.be/TwoStep1234');
+    expect(xWeightedLength(withUrl.replyText)).toBeLessThanOrEqual(280);
+
+    const withoutUrl = buildXPostPayload(
+      makeEpisode({ publishedYouTubeUrl: undefined }),
+      DEFAULT_PUBLISH_SETTINGS
+    );
+    expect(withoutUrl.postText).not.toContain('youtu.be');
+    expect(withoutUrl.postText).not.toContain('本編リンクはリプ欄へ');
+    expect(withoutUrl.replyText).toBe('');
+  });
+
+  it('extracts YouTube playlist ID from raw PL ID and Studio/YouTube URLs', () => {
+    expect(extractYouTubePlaylistId('PL1234567890abcdef')).toBe('PL1234567890abcdef');
+    expect(
+      extractYouTubePlaylistId('https://www.youtube.com/playlist?list=PL1234567890abcdef')
+    ).toBe('PL1234567890abcdef');
+    expect(
+      extractYouTubePlaylistId('https://studio.youtube.com/playlist/PL1234567890abcdef/videos')
+    ).toBe('PL1234567890abcdef');
+    expect(extractYouTubePlaylistId('Agent Cast — テック＆AIニュース・ダイジェスト')).toBeNull();
+  });
+
+  it('defaults xPostMediaMode to reply_link_with_thumbnail and supports all 5 unified X media modes', () => {
+    expect(DEFAULT_PUBLISH_SETTINGS.xPostMediaMode).toBe('reply_link_with_thumbnail');
+    expect(DEFAULT_PUBLISH_SETTINGS.xIncludeYouTubeUrl).toBe(true);
     expect(DEFAULT_PUBLISH_SETTINGS.ytToXMediaMode).toBe('link_only');
     expect(DEFAULT_PUBLISH_SETTINGS.xAttachVideo).toBe(false);
 
     const ep = makeEpisode({ publishedYouTubeUrl: 'https://youtu.be/dQw4w9WgXcQ' });
 
-    // 1. link_only (default): includes YouTube URL, no MP4 attached
+    // 0. reply_link_with_thumbnail (default): two-step reply, thumbnail PNG, no MP4
+    expect(isXTwoStepReplyMode(DEFAULT_PUBLISH_SETTINGS)).toBe(true);
+    expect(shouldAttachThumbnailToXPost(DEFAULT_PUBLISH_SETTINGS)).toBe(true);
     expect(
       shouldAttachVideoToXPost(DEFAULT_PUBLISH_SETTINGS, { isYtToXAutoLink: true, hasVideo: true })
+    ).toBe(false);
+    const twoStepPayload = buildXPostPayload(ep, DEFAULT_PUBLISH_SETTINGS);
+    expect(twoStepPayload.postText).not.toContain('youtu.be');
+    expect(twoStepPayload.replyText).toContain('https://youtu.be/dQw4w9WgXcQ');
+
+    // 1. link_only: includes YouTube URL, no MP4 attached, no thumbnail
+    expect(isXTwoStepReplyMode({ xPostMediaMode: 'link_only' })).toBe(false);
+    expect(shouldAttachThumbnailToXPost({ xPostMediaMode: 'link_only' })).toBe(false);
+    expect(
+      shouldAttachVideoToXPost(
+        { ...DEFAULT_PUBLISH_SETTINGS, xPostMediaMode: 'link_only' },
+        { isYtToXAutoLink: true, hasVideo: true }
+      )
     ).toBe(false);
     expect(
       buildXPostPayload(ep, { ...DEFAULT_PUBLISH_SETTINGS, xPostMediaMode: 'link_only' }).postText
@@ -768,5 +837,395 @@ describe('auto-publish payload & helpers', () => {
 
     expect(postClicked).not.toHaveBeenCalled();
     expect(reports[0].message).toContain('アカウント不一致');
+  });
+
+  async function runYouTubePodcastPlaylistScenario(opts: {
+    targetName: string;
+    alreadyChecked: boolean;
+    includeTargetItem: boolean;
+  }) {
+    document.body.innerHTML = '';
+    delete (window as Window & { __agentCastYtHelper__?: boolean }).__agentCastYtHelper__;
+
+    const payload = new Uint8Array([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70]);
+    const blob = new Blob([payload], { type: 'video/mp4' });
+
+    const fileInput = document.createElement('input');
+    fileInput.type = 'file';
+    fileInput.name = 'Filedata';
+    let attachedFiles: File[] = [];
+    Object.defineProperty(fileInput, 'files', {
+      configurable: true,
+      set(val: FileList) {
+        attachedFiles = Array.from(val);
+      },
+      get() {
+        return attachedFiles as unknown as FileList;
+      },
+    });
+    document.body.appendChild(fileInput);
+
+    const checkboxClicked = vi.fn();
+    const playlistDoneClicked = vi.fn();
+    const publishDoneClicked = vi.fn();
+
+    fileInput.addEventListener('change', () => {
+      const titleBox = document.createElement('div');
+      titleBox.id = 'textbox';
+      titleBox.setAttribute('contenteditable', 'true');
+      const descBox = document.createElement('div');
+      descBox.id = 'textbox';
+      descBox.setAttribute('contenteditable', 'true');
+
+      const playlistSection = document.createElement('ytcp-video-metadata-playlists');
+      const trigger = document.createElement('ytcp-text-dropdown-trigger');
+      trigger.id = 'trigger';
+      trigger.addEventListener('click', () => {
+        const dialog = document.createElement('ytcp-playlist-dialog');
+        if (opts.includeTargetItem) {
+          const item = document.createElement('ytcp-checkbox-lit');
+          item.textContent = 'Agent Cast — テック＆AIニュース・ダイジェスト';
+          item.setAttribute('data-playlist-id', 'PLtestPodcast12345');
+          item.setAttribute('aria-checked', opts.alreadyChecked ? 'true' : 'false');
+          item.addEventListener('click', () => {
+            checkboxClicked();
+            item.setAttribute('aria-checked', 'true');
+          });
+          dialog.appendChild(item);
+        } else {
+          const other = document.createElement('ytcp-checkbox-lit');
+          other.textContent = '別の再生リスト';
+          dialog.appendChild(other);
+        }
+
+        const donePlaylistBtn = document.createElement('ytcp-button');
+        donePlaylistBtn.className = 'done-button';
+        donePlaylistBtn.textContent = '完了';
+        donePlaylistBtn.addEventListener('click', () => {
+          playlistDoneClicked();
+          dialog.remove();
+        });
+        dialog.appendChild(donePlaylistBtn);
+        document.body.appendChild(dialog);
+      });
+      playlistSection.appendChild(trigger);
+
+      const videoLink = document.createElement('a');
+      videoLink.href = 'https://youtu.be/PodcastTest1';
+      videoLink.textContent = 'https://youtu.be/PodcastTest1';
+
+      const nextBtn = document.createElement('button');
+      nextBtn.id = 'next-button';
+      nextBtn.addEventListener('click', () => {
+        const pubRadio = document.createElement('tp-yt-paper-radio-button');
+        pubRadio.setAttribute('name', 'PUBLIC');
+        const doneBtn = document.createElement('button');
+        doneBtn.id = 'done-button';
+        doneBtn.addEventListener('click', () => {
+          publishDoneClicked();
+          doneBtn.remove();
+        });
+        document.body.appendChild(pubRadio);
+        document.body.appendChild(doneBtn);
+      });
+
+      document.body.appendChild(titleBox);
+      document.body.appendChild(descBox);
+      document.body.appendChild(playlistSection);
+      document.body.appendChild(videoLink);
+      document.body.appendChild(nextBtn);
+    });
+
+    const reports: Array<{ status: string; publishedUrl?: string }> = [];
+    const sendMessage = vi.fn((msg: Record<string, unknown>, cb?: (res: unknown) => void) => {
+      if (msg.type === 'GET_PENDING_PUBLISH_JOB') {
+        cb?.({
+          ok: true,
+          job: {
+            id: 'pub-yt-podcast',
+            mediaJobId: 'pub-media-podcast',
+            platform: 'youtube',
+            title: 'Podcast Episode',
+            description: '00:00 Intro',
+            visibility: 'public',
+            podcastPlaylistName: opts.targetName,
+            autoSubmit: true,
+            fileName: 'pod.mp4',
+            mimeType: 'video/mp4',
+            hasVideo: true,
+            videoSizeBytes: payload.byteLength,
+          },
+        });
+        return;
+      }
+      if (msg.type === 'GET_PENDING_PUBLISH_VIDEO_CHUNK') {
+        void readBlobChunkAsBase64(blob, (msg.offset as number) ?? 0, 1024).then((chunk) => {
+          cb?.({ ok: true, ...chunk });
+        });
+        return;
+      }
+      if (msg.type === 'REPORT_PUBLISH_RESULT') {
+        reports.push({
+          status: msg.status as string,
+          publishedUrl: msg.publishedUrl as string | undefined,
+        });
+        cb?.({ ok: true });
+      }
+    });
+
+    vi.stubGlobal('chrome', { runtime: { sendMessage, lastError: undefined } });
+    vi.stubGlobal('DataTransfer', MockDataTransfer);
+
+    injectYouTubePublishHelper();
+
+    await vi.waitFor(
+      () => {
+        expect(reports.some((r) => r.status === 'completed')).toBe(true);
+      },
+      { timeout: 4000 }
+    );
+
+    return { checkboxClicked, playlistDoneClicked, publishDoneClicked, reports };
+  }
+
+  it('selects configured YouTube podcast playlist by name during upload', async () => {
+    const fresh = await runYouTubePodcastPlaylistScenario({
+      targetName: 'Agent Cast — テック＆AIニュース・ダイジェスト',
+      alreadyChecked: false,
+      includeTargetItem: true,
+    });
+    expect(fresh.checkboxClicked).toHaveBeenCalledTimes(1);
+    expect(fresh.playlistDoneClicked).toHaveBeenCalledTimes(1);
+    expect(fresh.publishDoneClicked).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not uncheck already-selected YouTube podcast playlist (idempotent by PL ID)', async () => {
+    const checked = await runYouTubePodcastPlaylistScenario({
+      targetName: 'PLtestPodcast12345',
+      alreadyChecked: true,
+      includeTargetItem: true,
+    });
+    expect(checked.checkboxClicked).not.toHaveBeenCalled();
+    expect(checked.playlistDoneClicked).toHaveBeenCalledTimes(1);
+    expect(checked.publishDoneClicked).toHaveBeenCalledTimes(1);
+  });
+
+  it('completes YouTube publish gracefully and closes dialog even when configured podcast playlist is missing', async () => {
+    const missing = await runYouTubePodcastPlaylistScenario({
+      targetName: '存在しないポッドキャスト',
+      alreadyChecked: false,
+      includeTargetItem: false,
+    });
+    expect(missing.checkboxClicked).not.toHaveBeenCalled();
+    expect(missing.playlistDoneClicked).toHaveBeenCalledTimes(1);
+    expect(missing.publishDoneClicked).toHaveBeenCalledTimes(1);
+    expect(missing.reports.some((r) => r.status === 'completed')).toBe(true);
+  });
+
+  it('runs X.com two-step reply flow: attaches thumbnail PNG, posts parent without URL, navigates via toast, and posts reply', async () => {
+    const switcher = document.createElement('div');
+    switcher.setAttribute('data-testid', 'SideNav_AccountSwitcher_Button');
+    switcher.textContent = 'Kamihicouki @kamihicouki';
+    document.body.appendChild(switcher);
+
+    const parentTextarea = document.createElement('div');
+    parentTextarea.setAttribute('data-testid', 'tweetTextarea_0');
+    parentTextarea.textContent = '🎙 エピソード要約\n\n本編リンクはリプ欄へ 👇\n\n#agentCast';
+    document.body.appendChild(parentTextarea);
+
+    const fileInput = document.createElement('input');
+    fileInput.type = 'file';
+    fileInput.setAttribute('data-testid', 'fileInput');
+    let attachedFiles: File[] = [];
+    Object.defineProperty(fileInput, 'files', {
+      configurable: true,
+      set(val: FileList) {
+        attachedFiles = Array.from(val);
+        const attachments = document.createElement('div');
+        attachments.setAttribute('data-testid', 'attachments');
+        document.body.appendChild(attachments);
+      },
+      get() {
+        return attachedFiles as unknown as FileList;
+      },
+    });
+    document.body.appendChild(fileInput);
+
+    let replyTextarea: HTMLDivElement | null = null;
+    const replyClicked = vi.fn();
+    const postBtn = document.createElement('button');
+    postBtn.setAttribute('data-testid', 'tweetButton');
+    const parentPostClicked = vi.fn(() => {
+      parentTextarea.remove();
+      postBtn.remove();
+      const toast = document.createElement('div');
+      toast.setAttribute('data-testid', 'toast');
+      const link = document.createElement('a');
+      link.href = 'https://x.com/kamihicouki/status/9988776655';
+      link.addEventListener('click', (e) => {
+        e.preventDefault();
+        toast.remove();
+        replyTextarea = document.createElement('div');
+        replyTextarea.setAttribute('data-testid', 'tweetTextarea_0');
+        document.body.appendChild(replyTextarea);
+
+        const replyBtn = document.createElement('button');
+        replyBtn.setAttribute('data-testid', 'tweetButtonInline');
+        replyBtn.addEventListener('click', () => {
+          replyClicked(replyTextarea?.textContent || '');
+          replyTextarea?.remove();
+        });
+        document.body.appendChild(replyBtn);
+      });
+      toast.appendChild(link);
+      document.body.appendChild(toast);
+    });
+    postBtn.addEventListener('click', parentPostClicked);
+    document.body.appendChild(postBtn);
+
+    const reports: Array<{ status: string; publishedUrl?: string }> = [];
+    const sendMessage = vi.fn((msg: Record<string, unknown>, cb?: (res: unknown) => void) => {
+      if (msg.type === 'GET_PENDING_PUBLISH_JOB') {
+        cb?.({
+          ok: true,
+          job: {
+            id: 'pub-x-two-step',
+            platform: 'x',
+            title: 'Two Step Episode',
+            postText: '🎙 エピソード要約\n\n本編リンクはリプ欄へ 👇\n\n#agentCast',
+            threadReplyText: 'refs',
+            expectedXHandle: '@kamihicouki',
+            youtubeUrl: 'https://youtu.be/dQw4w9WgXcQ',
+            twoStepReply: true,
+            replyText: '🎧 本編はこちら（YouTube / YouTube Music）\nhttps://youtu.be/dQw4w9WgXcQ',
+            thumbnailBase64: 'iVBORw0KGgo=',
+            thumbnailFileName: 'thumb.png',
+            thumbnailMimeType: 'image/png',
+            replyDelayMinMs: 0,
+            replyDelayMaxMs: 5,
+            autoSubmit: true,
+            hasVideo: false,
+          },
+        });
+        return;
+      }
+      if (msg.type === 'REPORT_PUBLISH_RESULT') {
+        reports.push({
+          status: msg.status as string,
+          publishedUrl: msg.publishedUrl as string | undefined,
+        });
+        cb?.({ ok: true });
+      }
+    });
+
+    vi.stubGlobal('chrome', { runtime: { sendMessage, lastError: undefined } });
+    vi.stubGlobal('DataTransfer', MockDataTransfer);
+
+    injectXPublishHelper();
+
+    await vi.waitFor(
+      () => {
+        expect(reports.some((r) => r.status === 'completed')).toBe(true);
+      },
+      { timeout: 6000 }
+    );
+
+    expect(attachedFiles).toHaveLength(1);
+    expect(attachedFiles[0].name).toBe('thumb.png');
+    expect(attachedFiles[0].type).toBe('image/png');
+    expect(parentPostClicked).toHaveBeenCalledTimes(1);
+    expect(replyClicked).toHaveBeenCalledTimes(1);
+    expect(replyClicked.mock.calls[0][0]).toContain('https://youtu.be/dQw4w9WgXcQ');
+    const completed = reports.find((r) => r.status === 'completed');
+    expect(completed?.publishedUrl).toBe('https://x.com/kamihicouki/status/9988776655');
+  });
+
+  it('reports failed while preserving parent post URL when X.com two-step reply confirmation times out', async () => {
+    const switcher = document.createElement('div');
+    switcher.setAttribute('data-testid', 'SideNav_AccountSwitcher_Button');
+    switcher.textContent = 'Kamihicouki @kamihicouki';
+    document.body.appendChild(switcher);
+
+    const parentTextarea = document.createElement('div');
+    parentTextarea.setAttribute('data-testid', 'tweetTextarea_0');
+    parentTextarea.textContent = '🎙 エピソード要約\n\n本編リンクはリプ欄へ 👇\n\n#agentCast';
+    document.body.appendChild(parentTextarea);
+
+    const postBtn = document.createElement('button');
+    postBtn.setAttribute('data-testid', 'tweetButton');
+    postBtn.addEventListener('click', () => {
+      parentTextarea.remove();
+      postBtn.remove();
+      const toast = document.createElement('div');
+      toast.setAttribute('data-testid', 'toast');
+      const link = document.createElement('a');
+      link.href = 'https://x.com/kamihicouki/status/1122334455';
+      link.addEventListener('click', (e) => {
+        e.preventDefault();
+        toast.remove();
+        const replyTextarea = document.createElement('div');
+        replyTextarea.setAttribute('data-testid', 'tweetTextarea_0');
+        document.body.appendChild(replyTextarea);
+
+        const replyBtn = document.createElement('button');
+        replyBtn.setAttribute('data-testid', 'tweetButtonInline');
+        // 送信失敗を模擬してテキストを消さない
+        document.body.appendChild(replyBtn);
+      });
+      toast.appendChild(link);
+      document.body.appendChild(toast);
+    });
+    document.body.appendChild(postBtn);
+
+    const reports: Array<{ status: string; message?: string; publishedUrl?: string }> = [];
+    const sendMessage = vi.fn((msg: Record<string, unknown>, cb?: (res: unknown) => void) => {
+      if (msg.type === 'GET_PENDING_PUBLISH_JOB') {
+        cb?.({
+          ok: true,
+          job: {
+            id: 'pub-x-two-step-timeout',
+            platform: 'x',
+            title: 'Two Step Timeout',
+            postText: '🎙 エピソード要約',
+            threadReplyText: 'refs',
+            expectedXHandle: '@kamihicouki',
+            youtubeUrl: 'https://youtu.be/dQw4w9WgXcQ',
+            twoStepReply: true,
+            replyText: '🎧 本編はこちら\nhttps://youtu.be/dQw4w9WgXcQ',
+            replyDelayMinMs: 0,
+            replyDelayMaxMs: 5,
+            replyConfirmTimeoutMs: 300,
+            autoSubmit: true,
+            hasVideo: false,
+          },
+        });
+        return;
+      }
+      if (msg.type === 'REPORT_PUBLISH_RESULT') {
+        reports.push({
+          status: msg.status as string,
+          message: msg.message as string | undefined,
+          publishedUrl: msg.publishedUrl as string | undefined,
+        });
+        cb?.({ ok: true });
+      }
+    });
+
+    vi.stubGlobal('chrome', { runtime: { sendMessage, lastError: undefined } });
+    vi.stubGlobal('DataTransfer', MockDataTransfer);
+
+    injectXPublishHelper();
+
+    await vi.waitFor(
+      () => {
+        expect(reports.some((r) => r.status === 'failed')).toBe(true);
+      },
+      { timeout: 6000 }
+    );
+
+    expect(reports.some((r) => r.status === 'completed')).toBe(false);
+    const failed = reports.find((r) => r.status === 'failed');
+    expect(failed?.publishedUrl).toBe('https://x.com/kamihicouki/status/1122334455');
+    expect(failed?.message).toContain('送信完了を確認できませんでした');
   });
 });

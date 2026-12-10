@@ -350,11 +350,18 @@ export type TTSMode = 'gemini_tts' | 'openai_tts' | 'macos_speech';
 export type YouTubeVisibility = 'unlisted' | 'private' | 'public';
 export type AutoPublishMode = 'full_auto' | 'manual_confirm';
 export type YtToXMediaMode = 'link_only' | 'link_and_video';
-export type XPostMediaMode = 'link_only' | 'link_and_video' | 'video_only' | 'text_only';
+export type XPostMediaMode =
+  | 'reply_link_with_thumbnail'
+  | 'link_only'
+  | 'link_and_video'
+  | 'video_only'
+  | 'text_only';
 
 export interface PublishSettings {
   youtubeChannelName: string;
   youtubeChannelIdOrUrl: string;
+  /** 公開後に自動追加する YouTube ポッドキャスト名または再生リストID (PL...) */
+  youtubePodcastName: string;
   youtubeDefaultVisibility: YouTubeVisibility;
   youtubeHashtags: string;
   xAccountHandle: string;
@@ -362,7 +369,7 @@ export interface PublishSettings {
   xAttachVideo: boolean;
   /** For YT -> X auto-linking, attach only the YouTube link (default) or also attach the MP4 video. */
   ytToXMediaMode: YtToXMediaMode;
-  /** Unified X post media/link mode (default: link_only). */
+  /** X 投稿のメディア・リンク方式（既定: サムネイル付き2段階リプライ）。 */
   xPostMediaMode: XPostMediaMode;
   /** 'full_auto' clicks final Publish/Post button automatically; 'manual_confirm' stops before final button. */
   autoPublishMode: AutoPublishMode;
@@ -377,13 +384,14 @@ export interface PublishSettings {
 export const DEFAULT_PUBLISH_SETTINGS: PublishSettings = {
   youtubeChannelName: '',
   youtubeChannelIdOrUrl: '',
+  youtubePodcastName: '',
   youtubeDefaultVisibility: 'unlisted',
   youtubeHashtags: '#agentCast #AIポッドキャスト #テックニュース',
   xAccountHandle: '',
   xHashtags: '#agentCast #AIラジオ',
   xAttachVideo: false,
   ytToXMediaMode: 'link_only',
-  xPostMediaMode: 'link_only',
+  xPostMediaMode: 'reply_link_with_thumbnail',
   autoPublishMode: 'full_auto',
   autoPublishAfterGenerateYouTube: false,
   autoPublishAfterGenerateX: false,

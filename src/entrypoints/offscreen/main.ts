@@ -1,6 +1,10 @@
 import { db, makeChapterKey, savePublishMedia } from '../../storage/db';
 import type { RuntimeRequest } from '../../shared/messages';
-import { renderEpisodeToMp4 } from '../../shared/publish-utils';
+import {
+  blobToBase64,
+  renderEpisodeThumbnailPng,
+  renderEpisodeToMp4,
+} from '../../shared/publish-utils';
 import {
   INITIAL_PLAYBACK_STATE,
   SOURCE_META,
@@ -396,6 +400,29 @@ chrome.runtime.onMessage.addListener((message: RuntimeRequest, _sender, sendResp
           fileName: rendered.fileName,
           videoSizeBytes: rendered.blob.size,
           durationSec: rendered.durationSec,
+        });
+      })().catch((err: unknown) => {
+        sendResponse({
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
+      return true;
+
+    case 'OFFSCREEN_RENDER_THUMBNAIL':
+      void (async () => {
+        const episode = await db.episodes.get(message.episodeId);
+        if (!episode) {
+          sendResponse({ ok: false, error: 'エピソードが見つかりません。' });
+          return;
+        }
+        const { blob, fileName } = await renderEpisodeThumbnailPng(episode);
+        const thumbnailBase64 = await blobToBase64(blob);
+        sendResponse({
+          ok: true,
+          thumbnailBase64,
+          fileName,
+          mimeType: 'image/png',
         });
       })().catch((err: unknown) => {
         sendResponse({
