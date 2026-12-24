@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  evaluateWebSessionPollDecision,
   runDomReadWebSessionState,
   runDomSubmitPromptInWebSession,
 } from '../src/providers/personal-only/web-llm-bridge';
@@ -299,5 +300,123 @@ describe('Web session DOM submit & state reader (Gemini / ChatGPT)', () => {
     expect(res.ok).toBe(true);
     expect(res.submitVerified).toBe(true);
     expect(clickedText).toBe(multi);
+  });
+
+  it('ignores Gemini Neon background-task notifications/confirmation overlays outside active chat and keeps hasCompletionUi false without model-response', () => {
+    document.body.innerHTML = `
+      <bard-sidenav>
+        <div class="response-container">
+          <message-content>整理が完了しました lineの公開設定ファイルから機密キーを確認する {}</message-content>
+          <button aria-label="コピー">content_copy</button>
+        </div>
+      </bard-sidenav>
+      <div class="cdk-overlay-container">
+        <div class="cdk-overlay-pane" role="alert">
+          <message-content>line-publicの.envを空にしconfig.yamlとSOUL.mdを最小権限構成へ進化しています完了Geminiの応答にこの操作を続行してもよろしいですか? {}</message-content>
+          <button aria-label="コピー">content_copy</button>
+        </div>
+      </div>
+      <main>
+        <user-query>ラジオ番組台本をJSON形式で作成してください</user-query>
+      </main>
+    `;
+
+    const state = runDomReadWebSessionState('gemini', 0, '');
+    expect(state.ok).toBe(true);
+    expect(state.responseText).toBe('');
+    expect(state.hasModelResponse).toBe(false);
+    expect(state.hasCompletionUi).toBe(false);
+  });
+
+  it('does not treat title-only JSON without chapters/turns as hasScriptKeys, but recognizes wrapped podcast.chapters', () => {
+    document.body.innerHTML = `
+      <main>
+        <model-response>
+          <message-content class="model-response-text">{"title":"unrelated status card"}</message-content>
+        </model-response>
+      </main>
+    `;
+    const titleOnly = runDomReadWebSessionState('gemini', 0, '');
+    expect(titleOnly.hasCompleteJson).toBe(true);
+    expect(titleOnly.hasScriptKeys).toBe(false);
+
+    const wrapped = JSON.stringify({ podcast: JSON.parse(SAMPLE_SCRIPT_JSON) });
+    document.body.innerHTML = `
+      <main>
+        <model-response>
+          <message-content class="model-response-text">${wrapped}</message-content>
+        </model-response>
+      </main>
+    `;
+    const wrappedState = runDomReadWebSessionState('gemini', 0, '');
+    expect(wrappedState.hasCompleteJson).toBe(true);
+    expect(wrappedState.hasScriptKeys).toBe(true);
+  });
+
+  it('prevents premature polling exit on unrelated non-script text or pre-navigation home DOM when requireScriptKeys is true', () => {
+    // 1. Pre-navigation /app fallback text without <model-response> should be ignored completely
+    const preNav = evaluateWebSessionPollDecision({
+      provider: 'gemini',
+      initialCount: 0,
+      requireScriptKeys: true,
+      stablePolls: 8,
+      elapsedMs: 12_000,
+      pollState: {
+        ok: true,
+        responseText: '整理が完了しました Geminiの応答にこの操作を続行してもよろしいですか? {}',
+        hasCompleteJson: true,
+        hasScriptKeys: false,
+        isGenerating: false,
+        hasCompletionUi: false,
+        responseCount: 0,
+        hasModelResponse: false,
+        hasChatPath: false,
+      },
+    });
+    expect(preNav.effectiveText).toBe('');
+    expect(preNav.shouldAccept).toBe(false);
+
+    // 2. Unrelated braces without chapters/turns inside a response at 15s must NOT exit early
+    const earlyUnrelated = evaluateWebSessionPollDecision({
+      provider: 'gemini',
+      initialCount: 0,
+      requireScriptKeys: true,
+      stablePolls: 6,
+      elapsedMs: 15_000,
+      pollState: {
+        ok: true,
+        responseText: 'ツール実行中 {}',
+        hasCompleteJson: true,
+        hasScriptKeys: false,
+        isGenerating: false,
+        hasCompletionUi: true,
+        responseCount: 1,
+        hasModelResponse: true,
+        hasChatPath: true,
+      },
+    });
+    expect(earlyUnrelated.shouldAccept).toBe(false);
+
+    // 3. Once the real podcast script JSON arrives and stabilizes, it accepts immediately
+    const realScript = evaluateWebSessionPollDecision({
+      provider: 'gemini',
+      initialCount: 0,
+      requireScriptKeys: true,
+      stablePolls: 1,
+      elapsedMs: 45_000,
+      pollState: {
+        ok: true,
+        responseText: SAMPLE_SCRIPT_JSON,
+        hasCompleteJson: true,
+        hasScriptKeys: true,
+        isGenerating: false,
+        hasCompletionUi: true,
+        responseCount: 1,
+        hasModelResponse: true,
+        hasChatPath: true,
+      },
+    });
+    expect(realScript.shouldAccept).toBe(true);
+    expect(realScript.effectiveText).toBe(SAMPLE_SCRIPT_JSON);
   });
 });

@@ -43,6 +43,10 @@ export interface WebSessionPollState {
   isThinking?: boolean;
   hasCompletionUi: boolean;
   responseCount: number;
+  /** True when an actual assistant response container (<model-response> / assistant turn) exists in the active chat. */
+  hasModelResponse?: boolean;
+  /** True when the tab URL has navigated to a specific chat thread (/app/<id> or /c/<id>). */
+  hasChatPath?: boolean;
   /** Compact diagnostic snapshot for actionable timeout error messages. */
   debugInfo?: string;
 }
@@ -199,7 +203,15 @@ export async function runDomSubmitPromptInWebSession(
       ? '[data-message-author-role="user"]'
       : 'user-query, .query-text, [data-test-id*="user-query"]';
 
-  const existingNodes = Array.from(document.querySelectorAll<HTMLElement>(containerSelector));
+  const submitNonChatSelector =
+    'bard-sidenav, side-navigation-content, [data-test-id="side-nav-container"], nav, aside, header, .cdk-overlay-container, .cdk-overlay-pane, [role="dialog"], [role="alertdialog"], [role="alert"], [role="status"], [role="menu"], snack-bar-container, simple-snack-bar, mat-snack-bar-container, [data-test-id*="notification"], [data-test-id*="toast"], [data-test-id*="banner"], [data-test-id*="background-task"], [data-test-id*="confirmation"]';
+  const submitChatRoot: ParentNode =
+    provider === 'gemini'
+      ? document.querySelector('main, chat-window, #chat-history, infinite-scroller.chat-history') || document
+      : document;
+  const existingNodes = Array.from(submitChatRoot.querySelectorAll<HTMLElement>(containerSelector)).filter(
+    (el) => provider !== 'gemini' || !el.closest(submitNonChatSelector)
+  );
   const initialCount = existingNodes.length;
   const initialLastText =
     existingNodes.length > 0
@@ -481,10 +493,20 @@ export function runDomReadWebSessionState(
         const parsed = JSON.parse(candidate);
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
           const obj = parsed as Record<string, unknown>;
+          const wrapperKeys = ['podcast', 'script', 'episode', 'data', 'result', 'output', 'response'];
+          const hasWrappedChapters = wrapperKeys.some((k) => {
+            const inner = obj[k];
+            return Boolean(
+              inner &&
+                typeof inner === 'object' &&
+                !Array.isArray(inner) &&
+                Array.isArray((inner as Record<string, unknown>).chapters)
+            );
+          });
           const hasScriptKeys =
             Array.isArray(obj.chapters) ||
             Array.isArray(obj.turns) ||
-            typeof obj.title === 'string';
+            hasWrappedChapters;
           return { complete: true, hasScriptKeys };
         }
       } catch {
@@ -552,8 +574,41 @@ export function runDomReadWebSessionState(
     return { complete: false, hasScriptKeys: false };
   };
 
-  const skipInsideSelector =
-    'user-query, .query-text, [data-test-id*="user-query"], model-thoughts, .thoughts-container, .thought-content, [data-test-id*="thought"], .thinking-container';
+  const nonChatChromeSelector = [
+    'bard-sidenav',
+    'side-navigation-content',
+    '[data-test-id="side-nav-container"]',
+    'nav',
+    'aside',
+    'header',
+    '.cdk-overlay-container',
+    '.cdk-overlay-pane',
+    '[role="dialog"]',
+    '[role="alertdialog"]',
+    '[role="alert"]',
+    '[role="status"]',
+    '[role="menu"]',
+    'snack-bar-container',
+    'simple-snack-bar',
+    'mat-snack-bar-container',
+    '[data-test-id*="notification"]',
+    '[data-test-id*="toast"]',
+    '[data-test-id*="banner"]',
+    '[data-test-id*="background-task"]',
+    '[data-test-id*="confirmation"]',
+  ].join(', ');
+
+  const skipInsideSelector = [
+    'user-query',
+    '.query-text',
+    '[data-test-id*="user-query"]',
+    'model-thoughts',
+    '.thoughts-container',
+    '.thought-content',
+    '[data-test-id*="thought"]',
+    '.thinking-container',
+    nonChatChromeSelector,
+  ].join(', ');
 
   const extractCleanText = (node: Element): string => {
     const clone = node.cloneNode(true) as Element;
@@ -568,6 +623,14 @@ export function runDomReadWebSessionState(
       '.actions-container',
       '.code-block-decoration',
       '.code-block-header',
+      '[role="dialog"]',
+      '[role="alertdialog"]',
+      '[role="alert"]',
+      '[role="status"]',
+      '[data-test-id*="confirmation"]',
+      '[data-test-id*="notification"]',
+      '[data-test-id*="toast"]',
+      '[data-test-id*="banner"]',
       'button',
     ];
     for (const sel of stripSelectors) {
@@ -587,11 +650,13 @@ export function runDomReadWebSessionState(
   };
 
   let responseCount = 0;
+  let hasModelResponse = false;
   let latestResponseContainer: Element | null = null;
 
   if (provider === 'chatgpt') {
     const nodes = Array.from(document.querySelectorAll('[data-message-author-role="assistant"]'));
     responseCount = nodes.length;
+    hasModelResponse = nodes.length > 0;
     latestResponseContainer = nodes[nodes.length - 1] || null;
     for (let i = nodes.length - 1; i >= 0; i--) {
       const node = nodes[i];
@@ -602,11 +667,17 @@ export function runDomReadWebSessionState(
       pushCandidate(node.textContent || '');
     }
   } else {
-    const modelResponses = Array.from(document.querySelectorAll('model-response'));
-    const allLegacy = Array.from(
-      document.querySelectorAll('model-response, message-content, .model-response-text')
+    const chatRoot: ParentNode =
+      document.querySelector('main, chat-window, #chat-history, infinite-scroller.chat-history') ||
+      document;
+    const modelResponses = Array.from(chatRoot.querySelectorAll('model-response')).filter(
+      (el) => !el.closest(nonChatChromeSelector)
     );
+    const allLegacy = Array.from(
+      chatRoot.querySelectorAll('model-response, message-content, .model-response-text')
+    ).filter((el) => !el.closest(nonChatChromeSelector));
     responseCount = allLegacy.length;
+    hasModelResponse = modelResponses.length > 0;
     latestResponseContainer = modelResponses[modelResponses.length - 1] || null;
 
     // Prioritize elements inside the latest model-response turns
@@ -627,10 +698,10 @@ export function runDomReadWebSessionState(
       pushCandidate(extractCleanText(mr));
     }
 
-    // Fallback scan only when <model-response> wrapper is absent (avoid picking stray <pre><code> elsewhere on the page)
+    // Fallback scan only when <model-response> wrapper is absent (scoped to chatRoot & excluding non-chat overlays/banners)
     if (modelResponses.length === 0) {
       const fallbackNodes = Array.from(
-        document.querySelectorAll(
+        chatRoot.querySelectorAll(
           'message-content, .model-response-text, structured-content-container, response-container'
         )
       );
@@ -728,7 +799,7 @@ export function runDomReadWebSessionState(
     }
     if (!isGenerating && latestResponseContainer) {
       const busy = latestResponseContainer.querySelector(
-        '[aria-busy="true"], .streaming, bard-avatar[aria-busy="true"]'
+        '[aria-busy="true"], .streaming, bard-avatar[aria-busy="true"], mat-progress-spinner, mat-progress-bar, [role="progressbar"]'
       );
       if (busy && isVisible(busy)) {
         isGenerating = true;
@@ -748,8 +819,9 @@ export function runDomReadWebSessionState(
         break;
       }
     }
-  } else {
-    const scope: ParentNode = latestResponseContainer || document;
+  } else if (latestResponseContainer) {
+    // Scope strictly to the active <model-response> container so copy/action buttons in
+    // notifications, background-task banners, or sidebars never trigger false completion.
     const completionSelectors = [
       'message-actions button',
       '.response-footer button',
@@ -761,7 +833,7 @@ export function runDomReadWebSessionState(
       'button[aria-label*="Bad response" i]',
     ];
     for (const sel of completionSelectors) {
-      const els = Array.from(scope.querySelectorAll(sel));
+      const els = Array.from(latestResponseContainer.querySelectorAll(sel));
       if (els.some((el) => isVisible(el))) {
         hasCompletionUi = true;
         break;
@@ -791,7 +863,7 @@ export function runDomReadWebSessionState(
   }
 
   const hasChatPath = /\/(app|c)\/[a-zA-Z0-9_-]+/.test(window.location.pathname);
-  const debugInfo = `chatPath=${hasChatPath} count=${responseCount} gen=${isGenerating} think=${isThinking} ui=${hasCompletionUi}`;
+  const debugInfo = `chatPath=${hasChatPath} mr=${hasModelResponse} count=${responseCount} gen=${isGenerating} think=${isThinking} ui=${hasCompletionUi}`;
 
   return {
     ok: true,
@@ -802,6 +874,8 @@ export function runDomReadWebSessionState(
     isThinking,
     hasCompletionUi,
     responseCount,
+    hasModelResponse,
+    hasChatPath,
     debugInfo,
   };
   } catch (err) {
@@ -2171,6 +2245,94 @@ export async function runDomOrganizePastGeminiScriptsToNotebook(
   };
 }
 
+export interface WebSessionPollDecisionInput {
+  provider: 'chatgpt' | 'gemini';
+  pollState: WebSessionPollState;
+  initialCount: number;
+  requireScriptKeys: boolean;
+  stablePolls: number;
+  elapsedMs: number;
+}
+
+/**
+ * Pure decision helper for the Service Worker polling loop.
+ * Guards against premature exit on unrelated Gemini Neon notifications/status cards
+ * or pre-navigation home-screen DOM before the real podcast script <model-response> arrives.
+ * Exported for unit testing.
+ */
+export function evaluateWebSessionPollDecision(input: WebSessionPollDecisionInput): {
+  effectiveText: string;
+  shouldAccept: boolean;
+} {
+  const { provider, pollState, initialCount, requireScriptKeys, stablePolls, elapsedMs } = input;
+  const rawTxt = pollState.responseText || '';
+
+  // On a brand-new Gemini chat (/app), ignore stray fallback text before a <model-response> mounts
+  // or the URL navigates to /app/<chatId> (unless valid script keys are already present).
+  if (
+    provider === 'gemini' &&
+    initialCount === 0 &&
+    pollState.hasModelResponse === false &&
+    pollState.hasChatPath === false &&
+    !pollState.hasScriptKeys
+  ) {
+    return { effectiveText: '', shouldAccept: false };
+  }
+
+  if (!rawTxt) {
+    return { effectiveText: '', shouldAccept: false };
+  }
+
+  const meetsJsonRequirement =
+    pollState.hasCompleteJson && (!requireScriptKeys || Boolean(pollState.hasScriptKeys));
+
+  // Fast completion: valid balanced JSON (with required script keys when requested) + generation finished
+  if (meetsJsonRequirement && !pollState.isGenerating) {
+    if ((pollState.hasCompletionUi && stablePolls >= 1) || stablePolls >= 2) {
+      return { effectiveText: rawTxt, shouldAccept: true };
+    }
+  }
+
+  // Guard against false-positive isGenerating selector when complete JSON has stabilized
+  if (meetsJsonRequirement && stablePolls >= 5) {
+    return { effectiveText: rawTxt, shouldAccept: true };
+  }
+
+  const hasScriptKeywordHint = rawTxt.includes('"chapters"') || rawTxt.includes('"turns"');
+  const hasActualResponseContainer = pollState.hasModelResponse !== false;
+
+  // Fallback when response is not strict JSON (e.g. minor syntax quirk repairable by json-repair)
+  if (!pollState.isGenerating && rawTxt.includes('{') && rawTxt.includes('}')) {
+    if (!requireScriptKeys || pollState.hasScriptKeys || hasScriptKeywordHint) {
+      if ((pollState.hasCompletionUi && stablePolls >= 3) || stablePolls >= 12) {
+        return { effectiveText: rawTxt, shouldAccept: true };
+      }
+    } else if (hasActualResponseContainer && elapsedMs >= 30_000) {
+      // Unrelated JSON/braces without script keys: wait longer so transient status/tool cards
+      // never abort a podcast script that is still starting or thinking.
+      if (
+        (pollState.hasCompletionUi && stablePolls >= 12) ||
+        (elapsedMs >= 60_000 && stablePolls >= 20)
+      ) {
+        return { effectiveText: rawTxt, shouldAccept: true };
+      }
+    }
+  }
+
+  // Plain prose fallback (no JSON braces at all)
+  if (!pollState.isGenerating && pollState.hasCompletionUi && !rawTxt.includes('{')) {
+    if (!requireScriptKeys) {
+      if (stablePolls >= 4) {
+        return { effectiveText: rawTxt, shouldAccept: true };
+      }
+    } else if (hasActualResponseContainer && elapsedMs >= 30_000 && stablePolls >= 12) {
+      return { effectiveText: rawTxt, shouldAccept: true };
+    }
+  }
+
+  return { effectiveText: rawTxt, shouldAccept: false };
+}
+
 export async function runPromptViaWebSession(
   provider: 'chatgpt' | 'gemini',
   prompt: string,
@@ -2258,7 +2420,15 @@ export async function runPromptViaWebSession(
         everSawGeneratingOrThinking = true;
       }
 
-      const txt = pollState.responseText;
+      const preCheck = evaluateWebSessionPollDecision({
+        provider,
+        pollState,
+        initialCount: submitPayload.initialCount,
+        requireScriptKeys: Boolean(options?.requireScriptKeys),
+        stablePolls,
+        elapsedMs,
+      });
+      const txt = preCheck.effectiveText;
       if (!txt) {
         const activelyThinking = Boolean(pollState.isGenerating || pollState.isThinking);
         options?.onProgress?.(
@@ -2298,37 +2468,16 @@ export async function runPromptViaWebSession(
           : `応答確認中 ${txt.length.toLocaleString()}文字 (${elapsedSec}秒)`
       );
 
-      const meetsJsonRequirement =
-        pollState.hasCompleteJson && (!options?.requireScriptKeys || Boolean(pollState.hasScriptKeys));
-
-      // Fast completion: valid balanced JSON (with required script keys when requested) + generation finished
-      if (meetsJsonRequirement && !pollState.isGenerating) {
-        if ((pollState.hasCompletionUi && stablePolls >= 1) || stablePolls >= 2) {
-          responseText = txt;
-          break;
-        }
-      }
-
-      // Guard against false-positive isGenerating selector when complete JSON has stabilized
-      if (meetsJsonRequirement && stablePolls >= 5) {
-        responseText = txt;
-        break;
-      }
-
-      // Fallback when response is not strict JSON (e.g. minor syntax quirk) or lacks expected keys after generation stopped.
-      // Require completion UI (6 polls / ~9s when script keys are missing, else 3 polls / ~4.5s) or a longer quiet period (12 polls / ~18s).
-      if (!pollState.isGenerating && txt.includes('{') && txt.includes('}')) {
-        const minUiPolls = options?.requireScriptKeys && !pollState.hasScriptKeys ? 6 : 3;
-        if ((pollState.hasCompletionUi && stablePolls >= minUiPolls) || stablePolls >= 12) {
-          responseText = txt;
-          break;
-        }
-      }
-
-      // If the provider finished with plain prose (no JSON braces at all) and completion UI is visible, exit promptly
-      // instead of waiting out the full 360s total timeout.
-      if (!pollState.isGenerating && pollState.hasCompletionUi && !txt.includes('{') && stablePolls >= 4) {
-        responseText = txt;
+      const decision = evaluateWebSessionPollDecision({
+        provider,
+        pollState,
+        initialCount: submitPayload.initialCount,
+        requireScriptKeys: Boolean(options?.requireScriptKeys),
+        stablePolls,
+        elapsedMs,
+      });
+      if (decision.shouldAccept) {
+        responseText = decision.effectiveText;
         break;
       }
     }
