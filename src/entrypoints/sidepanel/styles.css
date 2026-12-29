@@ -2351,3 +2351,33 @@ input[type='checkbox'] {
     scroll-behavior: auto !important;
   }
 }
+
+.header-deepdive-btn {
+  appearance: none;
+  height: 23px;
+  padding: 0 8px;
+  border-radius: var(--radius);
+  border: 1px solid var(--line-subtle);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  transition: border-color var(--t) var(--ease), background var(--t) var(--ease);
+}
+
+.header-deepdive-btn::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--braun-orange);
+}
+
+.header-deepdive-btn:hover {
+  border-color: var(--line-strong);
+  background: var(--bg-surface-hover);
+}

@@ -6,6 +6,10 @@ import {
   renderEpisodeToMp4,
 } from '../../shared/publish-utils';
 import {
+  renderDeepDiveThumbnailPng,
+  renderDeepDiveToMp4,
+} from '../../deep-dive/canvas-renderer';
+import {
   INITIAL_PLAYBACK_STATE,
   SOURCE_META,
   type EpisodeChapter,
@@ -381,7 +385,13 @@ chrome.runtime.onMessage.addListener((message: RuntimeRequest, _sender, sendResp
           sendResponse({ ok: false, error: 'エピソードが見つかりません。' });
           return;
         }
-        const rendered = await renderEpisodeToMp4(episode);
+        const ddRecord =
+          episode.episodeKind === 'deep_dive'
+            ? await db.deepDiveScripts.get(episode.id)
+            : undefined;
+        const rendered = ddRecord
+          ? await renderDeepDiveToMp4(episode, ddRecord.sceneScript)
+          : await renderEpisodeToMp4(episode);
         if (!rendered) {
           sendResponse({ ok: true, hasVideo: false });
           return;
@@ -416,7 +426,13 @@ chrome.runtime.onMessage.addListener((message: RuntimeRequest, _sender, sendResp
           sendResponse({ ok: false, error: 'エピソードが見つかりません。' });
           return;
         }
-        const { blob, fileName } = await renderEpisodeThumbnailPng(episode);
+        const ddRecord =
+          episode.episodeKind === 'deep_dive'
+            ? await db.deepDiveScripts.get(episode.id)
+            : undefined;
+        const { blob, fileName } = ddRecord
+          ? await renderDeepDiveThumbnailPng(ddRecord.sceneScript)
+          : await renderEpisodeThumbnailPng(episode);
         const thumbnailBase64 = await blobToBase64(blob);
         sendResponse({
           ok: true,

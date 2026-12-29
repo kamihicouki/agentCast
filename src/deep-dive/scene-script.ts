@@ -1,0 +1,1112 @@
+import type {
+  ChapterSourceRef,
+  DialogueTurn,
+  EpisodeChapter,
+  ExtensionSettings,
+  SourceId,
+} from '../shared/types';
+import { detectSourceFromUrl } from '../shared/url-utils';
+
+export type DeepDiveSpeaker = 'kai' | 'mio';
+export type DeepDiveThemeMode = 'dark_chassis' | 'paper_light';
+export type ScenePrimitiveType =
+  | 'arch_flow'
+  | 'code_morph'
+  | 'source_spotlight'
+  | 'tradeoff_matrix'
+  | 'trace_log';
+
+export interface DeepDiveChapter {
+  chapterId: string;
+  indexLabel: string; // "01", "02", ...
+  title: string;
+}
+
+export type SourceRefKind =
+  | 'official_docs'
+  | 'rfc_spec'
+  | 'github_repo'
+  | 'github_pr_issue'
+  | 'benchmark_article';
+
+export interface DeepDiveSourceRef {
+  refId: string;
+  title: string;
+  url: string;
+  kind: SourceRefKind;
+  accessedDate: string;
+}
+
+// 1. ArchFlow
+export interface ArchFlowZone {
+  zoneId: string;
+  label: string;
+}
+
+export interface ArchFlowNode {
+  nodeId: string;
+  label: string;
+  sublabel?: string;
+  kind: 'client' | 'service' | 'worker' | 'store' | 'queue' | 'external';
+  zoneId?: string;
+}
+
+export interface ArchFlowEdge {
+  edgeId: string;
+  from: string;
+  to: string;
+  protocolLabel?: string;
+  style?: 'solid' | 'dashed';
+}
+
+export interface ArchFlowScene {
+  sceneId: string;
+  type: 'arch_flow';
+  title: string;
+  direction?: 'LR' | 'TB';
+  zones?: ArchFlowZone[];
+  nodes: ArchFlowNode[];
+  edges: ArchFlowEdge[];
+}
+
+// 2. CodeMorph
+export interface CodeSnapshot {
+  snapshotId: string;
+  tabLabel: string;
+  code: string;
+}
+
+export type SupportedCodeLanguage =
+  | 'typescript'
+  | 'javascript'
+  | 'python'
+  | 'go'
+  | 'rust'
+  | 'bash'
+  | 'json'
+  | 'yaml'
+  | 'sql'
+  | 'http';
+
+export interface CodeMorphScene {
+  sceneId: string;
+  type: 'code_morph';
+  filePath: string;
+  language: SupportedCodeLanguage;
+  runtimeTag?: string;
+  snapshots: CodeSnapshot[];
+}
+
+// 3. SourceSpotlight
+export interface SpotlightRegion {
+  regionId: string;
+  label?: string;
+  xPct: number;
+  yPct: number;
+  wPct: number;
+  hPct: number;
+}
+
+export interface SourceSpotlightScene {
+  sceneId: string;
+  type: 'source_spotlight';
+  sourceRefId: string;
+  sectionHeading: string;
+  imageAssetPath?: string;
+  verbatimQuote: string;
+  highlights?: string[];
+  regions?: SpotlightRegion[];
+}
+
+// 4. TradeoffMatrix
+export interface TradeoffCell {
+  text: string;
+  emphasis?: 'advantage' | 'caution' | 'neutral';
+}
+
+export interface TradeoffRow {
+  rowId: string;
+  criterion: string;
+  cells: TradeoffCell[];
+}
+
+export interface TradeoffMatrixScene {
+  sceneId: string;
+  type: 'tradeoff_matrix';
+  title: string;
+  optionHeaders: string[];
+  rows: TradeoffRow[];
+  decisionRule: string;
+}
+
+// 5. TraceLog
+export interface TraceLogEntry {
+  entryId: string;
+  timestampLabel?: string;
+  direction?: 'req' | 'res' | 'err' | 'info';
+  headline: string;
+  payload?: string;
+}
+
+export interface TraceLogScene {
+  sceneId: string;
+  type: 'trace_log';
+  title: string;
+  provenance: 'CAPTURED' | 'ILLUSTRATIVE';
+  layout: 'terminal_stream' | 'protocol_exchange';
+  actors?: [string, string];
+  entries: TraceLogEntry[];
+}
+
+export type SceneDefinition =
+  | ArchFlowScene
+  | CodeMorphScene
+  | SourceSpotlightScene
+  | TradeoffMatrixScene
+  | TraceLogScene;
+
+export type BeatVisualState =
+  | {
+      sceneType: 'arch_flow';
+      activeNodeIds?: string[];
+      activeEdgeIds?: string[];
+      packetFlow?: boolean;
+      dimInactive?: boolean;
+      callout?: { targetNodeId: string; text: string };
+    }
+  | {
+      sceneType: 'code_morph';
+      snapshotId: string;
+      focusLineRanges?: [number, number][];
+      inspectorNote?: {
+        heading: string;
+        points: string[];
+      };
+    }
+  | {
+      sceneType: 'source_spotlight';
+      activeRegionId?: string | null;
+      annotationText?: string;
+    }
+  | {
+      sceneType: 'tradeoff_matrix';
+      visibleRowIds: string[];
+      activeRowId?: string;
+      activeOptionIndex?: number;
+      showDecisionRule?: boolean;
+    }
+  | {
+      sceneType: 'trace_log';
+      visibleEntryIds: string[];
+      activeEntryId: string;
+      highlightTokens?: string[];
+    };
+
+export interface BeatTiming {
+  speechDurationMs: number;
+  pauseAfterMs: number;
+  startFrame: number;
+  durationInFrames: number;
+  endFrame: number;
+}
+
+export interface DeepDiveBeat {
+  beatId: string;
+  chapterId: string;
+  speaker: DeepDiveSpeaker;
+  spokenText: string;
+  subtitleText: string;
+  sceneId: string;
+  visual: BeatVisualState;
+  timing?: BeatTiming;
+}
+
+export interface SceneScript {
+  schemaVersion: '1.0';
+  episodeMeta: {
+    episodeId: string;
+    keyword: string;
+    focusAngle: string;
+    title: string;
+    recordedAt: string;
+    fps: 30;
+    width: 1920;
+    height: 1080;
+    theme: DeepDiveThemeMode;
+  };
+  sources: DeepDiveSourceRef[];
+  chapters: DeepDiveChapter[];
+  scenes: SceneDefinition[];
+  beats: DeepDiveBeat[];
+}
+
+export interface HydratedDeepDiveBundle {
+  script: SceneScript;
+  totalFrames: number;
+  totalDurationSec: number;
+  youtubeDescription: string;
+}
+
+export const MAX_CODE_LINES = 22;
+export const MAX_CODE_LINE_CHARS = 76;
+
+function isNonEmptyString(val: unknown): val is string {
+  return typeof val === 'string' && val.trim().length > 0;
+}
+
+/**
+ * Pure TypeScript strict schema & cross-reference validator matching SceneScript v1.0.
+ */
+export function validateSceneScript(
+  raw: unknown
+): { ok: true; data: SceneScript } | { ok: false; issues: string[] } {
+  const issues: string[] = [];
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, issues: ['Root value must be a JSON object.'] };
+  }
+
+  const doc = raw as Record<string, unknown>;
+  if (doc.schemaVersion !== '1.0') {
+    issues.push(`schemaVersion must be "1.0" (received ${JSON.stringify(doc.schemaVersion)}).`);
+  }
+
+  const meta = doc.episodeMeta as Record<string, unknown> | undefined;
+  if (!meta || typeof meta !== 'object') {
+    issues.push('episodeMeta object is required.');
+  } else {
+    if (!isNonEmptyString(meta.keyword)) issues.push('episodeMeta.keyword is required.');
+    if (!isNonEmptyString(meta.title)) issues.push('episodeMeta.title is required.');
+  }
+
+  const sources = Array.isArray(doc.sources) ? doc.sources : [];
+  if (sources.length === 0) {
+    issues.push('sources[] must contain at least 1 primary source.');
+  }
+
+  const chapters = Array.isArray(doc.chapters) ? doc.chapters : [];
+  if (chapters.length < 2) {
+    issues.push('chapters[] must contain at least 2 chapters.');
+  }
+
+  const scenes = Array.isArray(doc.scenes) ? doc.scenes : [];
+  if (scenes.length === 0) {
+    issues.push('scenes[] must contain at least 1 scene definition.');
+  }
+
+  const beats = Array.isArray(doc.beats) ? doc.beats : [];
+  if (beats.length < 3) {
+    issues.push('beats[] must contain at least 3 beats.');
+  }
+
+  if (issues.length > 0) {
+    return { ok: false, issues };
+  }
+
+  const sourceIds = new Set<string>();
+  sources.forEach((s: Record<string, unknown>, idx: number) => {
+    if (!isNonEmptyString(s?.refId)) {
+      issues.push(`sources[${idx}].refId is required.`);
+    } else {
+      sourceIds.add(s.refId);
+    }
+    if (!isNonEmptyString(s?.title)) issues.push(`sources[${idx}].title is required.`);
+    if (!isNonEmptyString(s?.url) || !/^https?:\/\//i.test(s.url)) {
+      issues.push(`sources[${idx}].url must be a valid http(s) URL.`);
+    }
+  });
+
+  const chapterIds = new Set<string>();
+  chapters.forEach((c: Record<string, unknown>, idx: number) => {
+    if (!isNonEmptyString(c?.chapterId)) {
+      issues.push(`chapters[${idx}].chapterId is required.`);
+    } else {
+      chapterIds.add(c.chapterId);
+    }
+    if (!isNonEmptyString(c?.title)) {
+      issues.push(`chapters[${idx}].title is required.`);
+    }
+  });
+
+  const sceneMap = new Map<string, SceneDefinition>();
+  scenes.forEach((scRaw: unknown, idx: number) => {
+    if (!scRaw || typeof scRaw !== 'object') {
+      issues.push(`scenes[${idx}] must be an object.`);
+      return;
+    }
+    const sc = scRaw as Record<string, unknown>;
+    if (!isNonEmptyString(sc.sceneId)) {
+      issues.push(`scenes[${idx}].sceneId is required.`);
+      return;
+    }
+    const type = sc.type as ScenePrimitiveType;
+    if (
+      type !== 'arch_flow' &&
+      type !== 'code_morph' &&
+      type !== 'source_spotlight' &&
+      type !== 'tradeoff_matrix' &&
+      type !== 'trace_log'
+    ) {
+      issues.push(`Scene "${sc.sceneId}" has unsupported type "${String(sc.type)}".`);
+      return;
+    }
+
+    if (type === 'arch_flow') {
+      const nodes = Array.isArray(sc.nodes) ? sc.nodes : [];
+      const edges = Array.isArray(sc.edges) ? sc.edges : [];
+      if (nodes.length < 2 || nodes.length > 8) {
+        issues.push(`ArchFlow scene "${sc.sceneId}" must have 2..8 nodes (got ${nodes.length}).`);
+      }
+      const nodeIds = new Set(nodes.map((n: Record<string, unknown>) => String(n?.nodeId || '')));
+      edges.forEach((e: Record<string, unknown>, ei: number) => {
+        if (!nodeIds.has(String(e?.from || '')) || !nodeIds.has(String(e?.to || ''))) {
+          issues.push(
+            `ArchFlow scene "${sc.sceneId}" edges[${ei}] references unknown nodeId (${String(e?.from)} -> ${String(e?.to)}).`
+          );
+        }
+      });
+    } else if (type === 'code_morph') {
+      const snaps = Array.isArray(sc.snapshots) ? sc.snapshots : [];
+      if (snaps.length === 0) {
+        issues.push(`CodeMorph scene "${sc.sceneId}" must have at least 1 snapshot.`);
+      }
+      snaps.forEach((snap: Record<string, unknown>, si: number) => {
+        if (!isNonEmptyString(snap?.snapshotId)) {
+          issues.push(`CodeMorph scene "${sc.sceneId}" snapshots[${si}].snapshotId is required.`);
+        }
+        const code = typeof snap?.code === 'string' ? snap.code : '';
+        const lines = code.split(/\r?\n/);
+        if (lines.length > MAX_CODE_LINES) {
+          issues.push(
+            `CodeMorph scene "${sc.sceneId}" snapshot "${String(snap?.snapshotId)}" has ${lines.length} lines (max ${MAX_CODE_LINES}).`
+          );
+        }
+        lines.forEach((ln, li) => {
+          if (ln.length > MAX_CODE_LINE_CHARS) {
+            issues.push(
+              `CodeMorph scene "${sc.sceneId}" snapshot "${String(snap?.snapshotId)}" line ${li + 1} is ${ln.length} chars (max ${MAX_CODE_LINE_CHARS}).`
+            );
+          }
+        });
+      });
+    } else if (type === 'source_spotlight') {
+      if (!isNonEmptyString(sc.sourceRefId) || !sourceIds.has(sc.sourceRefId)) {
+        issues.push(
+          `SourceSpotlight scene "${sc.sceneId}" references unknown sourceRefId "${String(sc.sourceRefId)}".`
+        );
+      }
+      if (!isNonEmptyString(sc.verbatimQuote)) {
+        issues.push(`SourceSpotlight scene "${sc.sceneId}" requires verbatimQuote.`);
+      }
+    } else if (type === 'tradeoff_matrix') {
+      const headers = Array.isArray(sc.optionHeaders) ? sc.optionHeaders : [];
+      const rows = Array.isArray(sc.rows) ? sc.rows : [];
+      if (headers.length < 2 || headers.length > 4) {
+        issues.push(
+          `TradeoffMatrix scene "${sc.sceneId}" optionHeaders must have 2..4 columns (got ${headers.length}).`
+        );
+      }
+      rows.forEach((r: Record<string, unknown>) => {
+        const cells = Array.isArray(r?.cells) ? r.cells : [];
+        if (cells.length !== headers.length) {
+          issues.push(
+            `TradeoffMatrix scene "${sc.sceneId}" row "${String(r?.rowId)}" has ${cells.length} cells but optionHeaders has ${headers.length}.`
+          );
+        }
+      });
+      if (!isNonEmptyString(sc.decisionRule)) {
+        issues.push(`TradeoffMatrix scene "${sc.sceneId}" requires decisionRule.`);
+      }
+    } else if (type === 'trace_log') {
+      if (sc.provenance !== 'CAPTURED' && sc.provenance !== 'ILLUSTRATIVE') {
+        issues.push(
+          `TraceLog scene "${sc.sceneId}" provenance must be "CAPTURED" or "ILLUSTRATIVE".`
+        );
+      }
+      const entries = Array.isArray(sc.entries) ? sc.entries : [];
+      if (entries.length === 0) {
+        issues.push(`TraceLog scene "${sc.sceneId}" requires at least 1 entry.`);
+      }
+    }
+
+    sceneMap.set(sc.sceneId, scRaw as SceneDefinition);
+  });
+
+  beats.forEach((bRaw: unknown, idx: number) => {
+    if (!bRaw || typeof bRaw !== 'object') {
+      issues.push(`beats[${idx}] must be an object.`);
+      return;
+    }
+    const b = bRaw as Record<string, unknown>;
+    const beatId = isNonEmptyString(b.beatId) ? b.beatId : `beat-${idx + 1}`;
+    if (!isNonEmptyString(b.chapterId) || !chapterIds.has(b.chapterId)) {
+      issues.push(`Beat "${beatId}" references unknown chapterId "${String(b.chapterId)}".`);
+    }
+    if (b.speaker !== 'kai' && b.speaker !== 'mio') {
+      issues.push(`Beat "${beatId}" speaker must be "kai" or "mio".`);
+    }
+    if (!isNonEmptyString(b.spokenText)) {
+      issues.push(`Beat "${beatId}" spokenText is required.`);
+    }
+    if (!isNonEmptyString(b.subtitleText)) {
+      issues.push(`Beat "${beatId}" subtitleText is required.`);
+    }
+    if (!isNonEmptyString(b.sceneId) || !sceneMap.has(b.sceneId)) {
+      issues.push(`Beat "${beatId}" references unknown sceneId "${String(b.sceneId)}".`);
+      return;
+    }
+
+    const scene = sceneMap.get(b.sceneId)!;
+    const vis = b.visual as Record<string, unknown> | undefined;
+    if (!vis || typeof vis !== 'object') {
+      issues.push(`Beat "${beatId}" visual object is required.`);
+      return;
+    }
+    if (vis.sceneType !== scene.type) {
+      issues.push(
+        `Beat "${beatId}" visual.sceneType "${String(vis.sceneType)}" does not match scene "${scene.sceneId}" type "${scene.type}".`
+      );
+      return;
+    }
+
+    if (scene.type === 'code_morph') {
+      const okSnap = scene.snapshots.some((s) => s.snapshotId === vis.snapshotId);
+      if (!okSnap) {
+        issues.push(
+          `Beat "${beatId}" references unknown snapshotId "${String(vis.snapshotId)}" in scene "${scene.sceneId}".`
+        );
+      }
+    } else if (scene.type === 'tradeoff_matrix') {
+      if (!Array.isArray(vis.visibleRowIds) || vis.visibleRowIds.length === 0) {
+        issues.push(`Beat "${beatId}" tradeoff_matrix visual.visibleRowIds must be non-empty.`);
+      }
+    } else if (scene.type === 'trace_log') {
+      if (!Array.isArray(vis.visibleEntryIds) || vis.visibleEntryIds.length === 0) {
+        issues.push(`Beat "${beatId}" trace_log visual.visibleEntryIds must be non-empty.`);
+      }
+      if (!isNonEmptyString(vis.activeEntryId)) {
+        issues.push(`Beat "${beatId}" trace_log visual.activeEntryId is required.`);
+      }
+    }
+  });
+
+  if (issues.length > 0) {
+    return { ok: false, issues };
+  }
+
+  // Normalize defaults cleanly
+  const normalizedMeta = meta!;
+  const cleanTitle = String(normalizedMeta.title).trim();
+  const prefixedTitle = cleanTitle.startsWith('[Deep Dive]')
+    ? cleanTitle
+    : `[Deep Dive] ${cleanTitle}`;
+
+  const normalized: SceneScript = {
+    schemaVersion: '1.0',
+    episodeMeta: {
+      episodeId: isNonEmptyString(normalizedMeta.episodeId)
+        ? normalizedMeta.episodeId.trim()
+        : `dd-${Date.now()}`,
+      keyword: String(normalizedMeta.keyword).trim(),
+      focusAngle: isNonEmptyString(normalizedMeta.focusAngle)
+        ? normalizedMeta.focusAngle.trim()
+        : '内部構造・コード実装・運用トレードオフの深堀り',
+      title: prefixedTitle,
+      recordedAt: isNonEmptyString(normalizedMeta.recordedAt)
+        ? normalizedMeta.recordedAt
+        : new Date().toISOString(),
+      fps: 30,
+      width: 1920,
+      height: 1080,
+      theme: normalizedMeta.theme === 'paper_light' ? 'paper_light' : 'dark_chassis',
+    },
+    sources: (sources as DeepDiveSourceRef[]).map((s, idx) => ({
+      refId: s.refId.trim(),
+      title: s.title.trim(),
+      url: s.url.trim(),
+      kind: s.kind || 'official_docs',
+      accessedDate: isNonEmptyString(s.accessedDate)
+        ? s.accessedDate
+        : new Date().toISOString().slice(0, 10),
+    })),
+    chapters: (chapters as DeepDiveChapter[]).map((c, idx) => ({
+      chapterId: c.chapterId.trim(),
+      indexLabel: isNonEmptyString(c.indexLabel)
+        ? c.indexLabel.trim()
+        : String(idx + 1).padStart(2, '0'),
+      title: c.title.trim(),
+    })),
+    scenes: scenes as SceneDefinition[],
+    beats: (beats as DeepDiveBeat[]).map((b, idx) => ({
+      ...b,
+      beatId: isNonEmptyString(b.beatId) ? b.beatId.trim() : `beat-${String(idx + 1).padStart(2, '0')}`,
+      spokenText: b.spokenText.trim(),
+      subtitleText: b.subtitleText.trim(),
+    })),
+  };
+
+  return { ok: true, data: normalized };
+}
+
+export function sanitizeSpokenTextForTts(spokenText: string): string {
+  return spokenText
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/https?:\/\/[^\s)]+/g, '公式URL')
+    .replace(/\s*->\s*/g, ' から ')
+    .replace(/\s*<->\s*/g, ' と ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function formatMmSsFromFrames(frame: number, fps = 30): string {
+  const totalSec = Math.max(0, Math.floor(frame / fps));
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  if (h > 0) {
+    return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  }
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+/**
+ * Hydrates 30fps BeatTiming across all beats.
+ * When `chapterDurationsSec` (measured from synthesized chapter audio blobs) is supplied,
+ * beat durations within each chapter scale proportionally to match the exact audio track length!
+ */
+export function hydrateSceneScriptTiming(
+  draft: SceneScript,
+  chapterDurationsSec?: Record<string, number>
+): HydratedDeepDiveBundle {
+  const fps = draft.episodeMeta.fps || 30;
+
+  // Group beats by chapterId to distribute chapter audio duration accurately when available
+  const rawBeatEstimates = draft.beats.map((beat, idx) => {
+    const nextBeat = draft.beats[idx + 1];
+    const baseSpeechMs = Math.max(2800, Math.round(beat.spokenText.length * 118));
+    let pauseAfterMs = 240;
+    if (nextBeat && nextBeat.chapterId !== beat.chapterId) {
+      pauseAfterMs = 520;
+    } else if (nextBeat && nextBeat.speaker === beat.speaker) {
+      pauseAfterMs = 160;
+    }
+    return { beat, baseSpeechMs, pauseAfterMs, totalMs: baseSpeechMs + pauseAfterMs };
+  });
+
+  const chapterTotalRawMs = new Map<string, number>();
+  for (const item of rawBeatEstimates) {
+    chapterTotalRawMs.set(
+      item.beat.chapterId,
+      (chapterTotalRawMs.get(item.beat.chapterId) || 0) + item.totalMs
+    );
+  }
+
+  let cursorFrame = 0;
+  const hydratedBeats: DeepDiveBeat[] = rawBeatEstimates.map((item) => {
+    const measuredChSec = chapterDurationsSec?.[item.beat.chapterId];
+    const chRawMs = chapterTotalRawMs.get(item.beat.chapterId) || item.totalMs;
+
+    let effectiveTotalMs = item.totalMs;
+    let effectivePauseMs = item.pauseAfterMs;
+    if (typeof measuredChSec === 'number' && measuredChSec > 0.5 && chRawMs > 0) {
+      const scale = (measuredChSec * 1000) / chRawMs;
+      effectiveTotalMs = Math.max(600, Math.round(item.totalMs * scale));
+      effectivePauseMs = Math.min(
+        Math.round(effectiveTotalMs * 0.25),
+        Math.round(item.pauseAfterMs * scale)
+      );
+    }
+
+    const speechDurationMs = Math.max(400, effectiveTotalMs - effectivePauseMs);
+    const durationInFrames = Math.max(15, Math.round((effectiveTotalMs / 1000) * fps));
+    const timing: BeatTiming = {
+      speechDurationMs,
+      pauseAfterMs: effectivePauseMs,
+      startFrame: cursorFrame,
+      durationInFrames,
+      endFrame: cursorFrame + durationInFrames,
+    };
+    cursorFrame += durationInFrames;
+
+    return {
+      ...item.beat,
+      timing,
+    };
+  });
+
+  const hydratedScript: SceneScript = {
+    ...draft,
+    beats: hydratedBeats,
+  };
+
+  const youtubeDescription = buildDeepDiveYoutubeDescription(hydratedScript, fps);
+
+  return {
+    script: hydratedScript,
+    totalFrames: Math.max(1, cursorFrame),
+    totalDurationSec: Math.max(1, Math.round(cursorFrame / fps)),
+    youtubeDescription,
+  };
+}
+
+export function buildDeepDiveYoutubeDescription(script: SceneScript, fps = 30): string {
+  const chapterMap = new Map(script.chapters.map((c) => [c.chapterId, c]));
+  const seenChapters = new Set<string>();
+  const chapterLines: string[] = [];
+
+  for (const beat of script.beats) {
+    if (seenChapters.has(beat.chapterId)) continue;
+    seenChapters.add(beat.chapterId);
+    const ch = chapterMap.get(beat.chapterId);
+    const startFrame = beat.timing?.startFrame ?? 0;
+    const ts = chapterLines.length === 0 ? '00:00' : formatMmSsFromFrames(startFrame, fps);
+    if (ch) {
+      chapterLines.push(`${ts} ${ch.title}`);
+    }
+  }
+
+  const d = new Date(script.episodeMeta.recordedAt);
+  const dateStr = Number.isNaN(d.getTime())
+    ? script.episodeMeta.recordedAt
+    : `${d.getFullYear()}/${String(d.getMonth() + 1).padStart(2, '0')}/${String(
+        d.getDate()
+      ).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(
+        d.getMinutes()
+      ).padStart(2, '0')}`;
+
+  const sourceLines = script.sources.map((s) => `・${s.title}\n  ${s.url}`);
+
+  return [
+    `${script.episodeMeta.keyword} を対象に、${script.episodeMeta.focusAngle} の観点から内部仕様・実装コード・運用トレードオフを深堀り解説したエピソードです。`,
+    '',
+    `収録日時: ${dateStr} / 生成: agentCast`,
+    '',
+    '【チャプター】',
+    ...chapterLines,
+    '',
+    '【参照リンク】',
+    ...sourceLines,
+  ].join('\n');
+}
+
+/**
+ * Maps SceneScript chapters & beats into PodcastEpisode EpisodeChapter[] so existing
+ * multi-speaker TTS engines (Gemini TTS, OpenAI TTS, Web Speech) and YouTube/X publishers work natively.
+ */
+export function convertSceneScriptToPodcastChapters(
+  script: SceneScript,
+  settings: Pick<ExtensionSettings, 'hostAName' | 'hostBName'>
+): EpisodeChapter[] {
+  const sourceRefs: ChapterSourceRef[] = script.sources.map((s) => ({
+    id: s.refId,
+    source: detectSourceFromUrl(s.url) as SourceId,
+    title: s.title,
+    url: s.url,
+  }));
+
+  return script.chapters
+    .map((ch, idx) => {
+      const chBeats = script.beats.filter((b) => b.chapterId === ch.chapterId);
+      const turns: DialogueTurn[] = chBeats.map((b) => ({
+        id: b.beatId,
+        speaker: b.speaker === 'kai' ? 'HostA' : 'HostB',
+        speakerName:
+          b.speaker === 'kai' ? settings.hostAName || 'カイ' : settings.hostBName || 'ミオ',
+        text: b.subtitleText,
+        spokenText: sanitizeSpokenTextForTts(b.spokenText),
+      }));
+
+      const durationSec = Math.max(
+        6,
+        Math.round(
+          chBeats.reduce(
+            (sum, b) =>
+              sum +
+              (b.timing
+                ? (b.timing.speechDurationMs + b.timing.pauseAfterMs) / 1000
+                : Math.max(3, b.spokenText.length * 0.12)),
+            0
+          )
+        )
+      );
+
+      return {
+        id: ch.chapterId,
+        index: idx,
+        title: ch.title,
+        summary: chBeats.map((b) => b.subtitleText).slice(0, 2).join(' ／ '),
+        sourceItems: idx === 0 ? sourceRefs : sourceRefs.slice(0, 2),
+        turns,
+        durationSec,
+        hasAudioBlob: false,
+      };
+    })
+    .filter((ch) => ch.turns.length > 0);
+}
+
+export function findBeatIndexAtFrame(beats: DeepDiveBeat[], frame: number): number {
+  for (let i = 0; i < beats.length; i++) {
+    const t = beats[i].timing;
+    if (t && frame >= t.startFrame && frame < t.endFrame) {
+      return i;
+    }
+  }
+  return Math.max(0, beats.length - 1);
+}
+
+export const SAMPLE_DEEP_DIVE_DOSSIER = `# Technical Dossier: MCP Streamable HTTP Transport (2026-07-28 Spec)
+
+## 1. 解決する本質的課題（Why & Historical Pain）
+- 2024-11-05版の旧 HTTP+SSE は常時接続用の /sse と要求送信用の /messages の2エンドポイントに分かれ、ロードバランサ配下のスケールやServerless運用が困難だった。
+- 2025-03-26〜2025-11-25版で単一エンドポイント /mcp へ統合されたが、Mcp-Session-Id と待受GETストリームが残っていた。2026-07-28版ではこれらを削除し、リクエスト完結型のステートレスWeb APIへ転換した。
+
+## 2. 論理アーキテクチャと通信・状態遷移
+- Zones: Agent Host / Edge Load Balancer / MCP Endpoint Cluster
+- 単一エンドポイント POST /mcp に JSON-RPC を送信し、即答は application/json、進捗通知は当該リクエスト専用の text/event-stream で返却する。
+- サーバ発の入力要求は常駐SSEではなく MRTR (InputRequiredResult) で返し、クライアントが inputResponses 付きで再POSTする。
+
+## 3. 一次ソース証跡リスト
+- [src-mcp-2025] Model Context Protocol Specification (2025-11-25) - Transports | rfc_spec | https://modelcontextprotocol.io/specification/2025-11-25/basic/transports
+- [src-mcp-2026] MCP Streamable HTTP 2026-07-28 Revision Analysis | benchmark_article | https://claude-media.com/articles/mcp-streamable-http-transport-spec
+`;
+
+export function createSampleDeepDiveScript(episodeId = `dd-demo-${Date.now()}`): SceneScript {
+  const nowIso = new Date().toISOString();
+  return {
+    schemaVersion: '1.0',
+    episodeMeta: {
+      episodeId,
+      keyword: 'MCP Streamable HTTP (2026-07-28 Spec)',
+      focusAngle: '旧HTTP+SSE・2025セッション方式から2026ステートレスPOST+MRTRへの設計転換',
+      title: '[Deep Dive] MCP Streamable HTTPの変遷とステートレス運用設計',
+      recordedAt: nowIso,
+      fps: 30,
+      width: 1920,
+      height: 1080,
+      theme: 'dark_chassis',
+    },
+    sources: [
+      {
+        refId: 'src-mcp-2025',
+        title: 'Model Context Protocol Specification (2025-11-25) - Transports',
+        url: 'https://modelcontextprotocol.io/specification/2025-11-25/basic/transports',
+        kind: 'rfc_spec',
+        accessedDate: nowIso.slice(0, 10),
+      },
+      {
+        refId: 'src-mcp-2026',
+        title: 'MCP Streamable HTTP 2026-07-28 Revision — Stateless POST & MRTR',
+        url: 'https://claude-media.com/articles/mcp-streamable-http-transport-spec',
+        kind: 'benchmark_article',
+        accessedDate: nowIso.slice(0, 10),
+      },
+    ],
+    chapters: [
+      { chapterId: 'ch-01', indexLabel: '01', title: '旧HTTP+SSEと常駐コネクションの壁' },
+      { chapterId: 'ch-02', indexLabel: '02', title: '単一POST統合と2026-07-28版の脱セッション' },
+      { chapterId: 'ch-03', indexLabel: '03', title: 'コード比較：Mcp-Session-Id廃止とMRTR' },
+      { chapterId: 'ch-04', indexLabel: '04', title: '世代別の運用トレードオフと判断基準' },
+    ],
+    scenes: [
+      {
+        sceneId: 'sc-arch-overview',
+        type: 'arch_flow',
+        title: 'MCP リモート接続アーキテクチャと水平スケール経路',
+        direction: 'LR',
+        zones: [
+          { zoneId: 'z-client', label: 'agent host' },
+          { zoneId: 'z-edge', label: 'edge / load balancer' },
+          { zoneId: 'z-server', label: 'mcp endpoint cluster' },
+        ],
+        nodes: [
+          { nodeId: 'n-client', label: 'MCP Client', sublabel: 'POST /mcp', kind: 'client', zoneId: 'z-client' },
+          { nodeId: 'n-lb', label: 'Edge Proxy / LB', sublabel: 'Round-Robin', kind: 'service', zoneId: 'z-edge' },
+          { nodeId: 'n-worker-a', label: 'MCP Worker #1', sublabel: 'JSON or Req SSE', kind: 'worker', zoneId: 'z-server' },
+          { nodeId: 'n-worker-b', label: 'MCP Worker #2', sublabel: 'Stateless Replica', kind: 'worker', zoneId: 'z-server' },
+          { nodeId: 'n-state', label: 'Handle Store', sublabel: 'Tool-scoped KV', kind: 'store', zoneId: 'z-server' },
+        ],
+        edges: [
+          { edgeId: 'e-c-lb', from: 'n-client', to: 'n-lb', protocolLabel: 'HTTPS POST' },
+          { edgeId: 'e-lb-w1', from: 'n-lb', to: 'n-worker-a', protocolLabel: 'JSON-RPC' },
+          { edgeId: 'e-lb-w2', from: 'n-lb', to: 'n-worker-b', protocolLabel: 'Any Replica' },
+          { edgeId: 'e-w2-st', from: 'n-worker-b', to: 'n-state', protocolLabel: 'Explicit Handle', style: 'dashed' },
+        ],
+      },
+      {
+        sceneId: 'sc-spec-spotlight',
+        type: 'source_spotlight',
+        sourceRefId: 'src-mcp-2025',
+        sectionHeading: 'Streamable HTTP > Single Endpoint Content-Type & 2026 Revision',
+        verbatimQuote:
+          'POST requests MUST include Accept: application/json, text/event-stream. The server responds with either application/json for immediate results or text/event-stream scoped strictly to that request.',
+        highlights: [
+          '1. Single Endpoint Rule: POST /mcp carries Accept: application/json, text/event-stream.',
+          '2. 2026-07-28 Revision: Removes long-lived GET SSE (405) and protocol Mcp-Session-Id.',
+        ],
+        regions: [
+          { regionId: 'reg-accept', label: '単一POST応答の動的切替規約', xPct: 4, yPct: 26, wPct: 44, hPct: 60 },
+          { regionId: 'reg-2026-diff', label: '2026-07-28版で削除された2要素', xPct: 52, yPct: 26, wPct: 44, hPct: 60 },
+        ],
+      },
+      {
+        sceneId: 'sc-wire-trace',
+        type: 'trace_log',
+        title: '2026-07-28 Streamable HTTP ワイヤートレース（GET廃止とMRTR）',
+        provenance: 'ILLUSTRATIVE',
+        layout: 'protocol_exchange',
+        actors: ['MCP Client (v2)', 'POST /mcp'],
+        entries: [
+          {
+            entryId: 'tr-legacy-get',
+            timestampLabel: '+0ms',
+            direction: 'err',
+            headline: 'GET /mcp -> 405 Method Not Allowed',
+            payload: '旧世代の待受GETストリームは廃止（旧クライアント世代判別用にも405を返却）',
+          },
+          {
+            entryId: 'tr-discover',
+            timestampLabel: '+14ms',
+            direction: 'req',
+            headline: 'POST /mcp (Mcp-Method: tools/call)',
+            payload: 'MCP-Protocol-Version: 2026-07-28 | Accept: application/json, text/event-stream',
+          },
+          {
+            entryId: 'tr-mrtr',
+            timestampLabel: '+48ms',
+            direction: 'res',
+            headline: '200 OK -> InputRequiredResult (MRTR)',
+            payload: '{ "inputRequests": [{ "id": "confirm-deploy", "prompt": "Approve prod?" }] }',
+          },
+          {
+            entryId: 'tr-resubmit',
+            timestampLabel: '+1820ms',
+            direction: 'req',
+            headline: 'POST /mcp (Retry with inputResponses)',
+            payload: 'SSE維持なしでクライアントが入力を添えて再POSTし、200 JSONで完結',
+          },
+        ],
+      },
+      {
+        sceneId: 'sc-code-evolution',
+        type: 'code_morph',
+        filePath: 'src/mcp/http-endpoint.ts',
+        language: 'typescript',
+        runtimeTag: 'Fetch Handler',
+        snapshots: [
+          {
+            snapshotId: 'snap-2025',
+            tabLabel: '2025-11-25: Session + GET SSE',
+            code: [
+              'export async function handleMcp(req: Request): Promise<Response> {',
+              "  if (req.method === 'GET') {",
+              '    return openLongLivedServerPushSse(req);',
+              '  }',
+              "  const sid = req.headers.get('Mcp-Session-Id');",
+              '  const session = sid ? await kv.getSession(sid) : null;',
+              '  if (sid && !session) {',
+              '    return new Response(null, { status: 404 }); // 再Initialize要求',
+              '  }',
+              '  const rpc = await req.json();',
+              '  const out = await runWithSession(rpc, session);',
+              '  return Response.json(out, {',
+              "    headers: { 'Mcp-Session-Id': session?.id ?? issueUuid() }",
+              '  });',
+              '}',
+            ].join('\n'),
+          },
+          {
+            snapshotId: 'snap-2026',
+            tabLabel: '2026-07-28: Stateless POST + MRTR',
+            code: [
+              'export async function handleMcp(req: Request): Promise<Response> {',
+              "  if (req.method === 'GET' || req.method === 'DELETE') {",
+              '    return new Response(null, { status: 405 }); // 常駐GET・Session廃止',
+              '  }',
+              '  const rpc = await req.json();',
+              '  const step = await executeStatelessTool(rpc);',
+              "  if (step.kind === 'needs_user_input') {",
+              '    return Response.json({ inputRequests: step.requests }); // MRTR',
+              '  }',
+              "  if (step.kind === 'progress_stream') {",
+              '    return new Response(step.sse, {',
+              "      headers: { 'Content-Type': 'text/event-stream' }",
+              '    }); // 切断＝当該リクエストのキャンセル合図',
+              '  }',
+              '  return Response.json(step.result);',
+              '}',
+            ].join('\n'),
+          },
+        ],
+      },
+      {
+        sceneId: 'sc-version-matrix',
+        type: 'tradeoff_matrix',
+        title: 'MCP HTTP トランスポート 3世代の設計比較',
+        optionHeaders: ['HTTP+SSE (2024-11)', 'Streamable (2025-11)', 'Streamable (2026-07)'],
+        rows: [
+          {
+            rowId: 'r-ep',
+            criterion: 'エンドポイント構成',
+            cells: [
+              { text: '/sse + /messages の2本', emphasis: 'caution' },
+              { text: '/mcp 単一 (POST/GET/DELETE)', emphasis: 'neutral' },
+              { text: '/mcp 単一 (POST完結)', emphasis: 'advantage' },
+            ],
+          },
+          {
+            rowId: 'r-sess',
+            criterion: 'セッション状態保持',
+            cells: [
+              { text: 'SSE接続に強結合', emphasis: 'caution' },
+              { text: 'Mcp-Session-Id (失効時404)', emphasis: 'neutral' },
+              { text: 'プロトコル層は完全ステートレス', emphasis: 'advantage' },
+            ],
+          },
+          {
+            rowId: 'r-rev',
+            criterion: 'サーバ発の入力要求',
+            cells: [
+              { text: '常駐SSE上へ逆方向送信', emphasis: 'neutral' },
+              { text: 'GET/応答SSE上へ逆方向送信', emphasis: 'neutral' },
+              { text: 'MRTR (InputRequiredResult再送)', emphasis: 'advantage' },
+            ],
+          },
+          {
+            rowId: 'r-cancel',
+            criterion: '切断・再開の扱い',
+            cells: [
+              { text: '切断時に状態不整合が起きやすい', emphasis: 'caution' },
+              { text: 'Last-Event-ID でGET再開', emphasis: 'neutral' },
+              { text: 'SSE切断＝即キャンセル・新ID再送', emphasis: 'advantage' },
+            ],
+          },
+        ],
+        decisionRule:
+          '新規リモートMCPサーバはオートスケール容易な 2026-07-28 ステートレスPOSTを基本とし、旧v1クライアント共存期間のみ 2025 セッション分岐を残す',
+      },
+    ],
+    beats: [
+      {
+        beatId: 'beat-01',
+        chapterId: 'ch-01',
+        speaker: 'mio',
+        spokenText:
+          'リモートMCPサーバーをコンテナやServerlessで運用しようとすると、初期のHTTPプラスSSE方式はかなり扱いづらかったですよね。常時接続が前提だとロードバランサーの裏でスケールさせにくいのが悩みでした。',
+        subtitleText: '課題：旧HTTP+SSEは常時接続とエンドポイント分離により、LB配下のオートスケールが困難',
+        sceneId: 'sc-arch-overview',
+        visual: {
+          sceneType: 'arch_flow',
+          activeNodeIds: ['n-client', 'n-lb'],
+          activeEdgeIds: ['e-c-lb'],
+          packetFlow: true,
+          dimInactive: true,
+          callout: { targetNodeId: 'n-lb', text: '接続固定がスケールの足かせ' },
+        },
+      },
+      {
+        beatId: 'beat-02',
+        chapterId: 'ch-02',
+        speaker: 'kai',
+        spokenText:
+          'そこで導入されたStreamable HTTPでは、通信を単一の /mcp へのPOSTに統合しました。クライアントはAcceptヘッダにJSONとevent-streamの両方を並べ、サーバーは即答ならJSON、進捗通知が必要ならそのPOST専用のSSEで返します。',
+        subtitleText: 'Streamable HTTPの基本：単一POSTに対し application/json かリクエスト専用 SSE を選択返却',
+        sceneId: 'sc-spec-spotlight',
+        visual: {
+          sceneType: 'source_spotlight',
+          activeRegionId: 'reg-accept',
+          annotationText: '一次仕様：Accept に application/json と text/event-stream の両指定が必須',
+        },
+      },
+      {
+        beatId: 'beat-03',
+        chapterId: 'ch-02',
+        speaker: 'kai',
+        spokenText:
+          'さらに重要なのが2026年7月28日版の改訂です。画面右側の整理にある通り、待ち受け用のGETストリームと Mcp-Session-Id によるプロトコル層のセッションが削除され、純粋なWeb APIに近い形へ振り切りました。',
+        subtitleText: '2026-07-28版の転換：待受GETストリームと Mcp-Session-Id を廃止し、リクエスト完結型へ移行',
+        sceneId: 'sc-spec-spotlight',
+        visual: {
+          sceneType: 'source_spotlight',
+          activeRegionId: 'reg-2026-diff',
+          annotationText: '2026-07-28改訂：常駐プロセス前提のセッションIDとLast-Event-ID再開を仕様から除去',
+        },
+      },
+      {
+        beatId: 'beat-04',
+        chapterId: 'ch-02',
+        speaker: 'mio',
+        spokenText:
+          '待受GETもセッションも消えたら、サーバー側からユーザーに追加確認を求めるリクエストはどうやって返すんですか？',
+        subtitleText: '疑問：常駐SSE無しでサーバー起点の入力要求や旧クライアント判別をどう処理するのか',
+        sceneId: 'sc-wire-trace',
+        visual: {
+          sceneType: 'trace_log',
+          visibleEntryIds: ['tr-legacy-get', 'tr-discover', 'tr-mrtr', 'tr-resubmit'],
+          activeEntryId: 'tr-mrtr',
+          highlightTokens: ['405 Method Not Allowed', '2026-07-28', 'InputRequiredResult'],
+        },
+      },
+      {
+        beatId: 'beat-05',
+        chapterId: 'ch-03',
+        speaker: 'kai',
+        spokenText:
+          'まず従来の2025年版コードを見てください。GETでのSSE待受と、Mcp-Session-IdをKVから引いて失効時に404を返すセッション管理をサーバー側で抱えていました。',
+        subtitleText: '2025-11-25版の実装：GET SSE待受と Mcp-Session-Id のKV照合・404失効制御が必要',
+        sceneId: 'sc-code-evolution',
+        visual: {
+          sceneType: 'code_morph',
+          snapshotId: 'snap-2025',
+          focusLineRanges: [[2, 9]],
+          inspectorNote: {
+            heading: '2025年版の運用負荷',
+            points: [
+              '複数レプリカ間でセッションストア共有が必須',
+              'Last-Event-ID再開用にイベント履歴保持も発生',
+            ],
+          },
+        },
+      },
+      {
+        beatId: 'beat-06',
+        chapterId: 'ch-03',
+        speaker: 'kai',
+        spokenText:
+          'これが2026年版へ変形するとこうなります。GETには405を返し、入力要求は InputRequiredResult として通常のレスポンスで返却します。これがMRTRで、クライアント側が回答を添えて再POSTするため接続を保持しません。',
+        subtitleText: '2026-07-28版の実装：GETは405返却、入力待ちは MRTR (InputRequiredResult) で接続を解放',
+        sceneId: 'sc-code-evolution',
+        visual: {
+          sceneType: 'code_morph',
+          snapshotId: 'snap-2026',
+          focusLineRanges: [
+            [2, 3],
+            [7, 13],
+          ],
+          inspectorNote: {
+            heading: 'CodeMorph 差分ポイント',
+            points: [
+              'Mcp-Session-Id 照合が消え完全ステートレス化',
+              'MRTRにより人間の承認待ち中もコネクション占有ゼロ',
+              'SSE応答ストリーム切断＝明確なキャンセルシグナル',
+            ],
+          },
+        },
+      },
+      {
+        beatId: 'beat-07',
+        chapterId: 'ch-04',
+        speaker: 'mio',
+        spokenText:
+          'どのWorkerレプリカにPOSTが飛んでも同じように捌けるから、ローリングデプロイも一気に楽になりますね。最後に3世代の判断基準を整理しておきましょう。',
+        subtitleText: 'まとめ：新規構築は2026ステートレスPOSTを標準とし、連続状態が必要なツールのみ明示ハンドルで設計',
+        sceneId: 'sc-version-matrix',
+        visual: {
+          sceneType: 'tradeoff_matrix',
+          visibleRowIds: ['r-ep', 'r-sess', 'r-rev', 'r-cancel'],
+          activeRowId: 'r-sess',
+          activeOptionIndex: 2,
+          showDecisionRule: true,
+        },
+      },
+    ],
+  };
+}

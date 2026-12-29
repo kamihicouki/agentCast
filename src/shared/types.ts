@@ -318,8 +318,19 @@ export type EpisodeStatus =
   | 'ready'
   | 'error';
 
+export type EpisodeKind = 'podcast' | 'deep_dive';
+
+export interface ReadableTabSummary {
+  id: number;
+  title: string;
+  url: string;
+}
+
 export interface PodcastEpisode {
   id: string;
+  episodeKind?: EpisodeKind;
+  deepDiveKeyword?: string;
+  deepDiveFocusAngle?: string;
   title: string;
   subtitle: string;
   createdAt: string;
@@ -362,6 +373,8 @@ export interface PublishSettings {
   youtubeChannelIdOrUrl: string;
   /** 公開後に自動追加する YouTube ポッドキャスト名または再生リストID (PL...) */
   youtubePodcastName: string;
+  /** Deep Dive 動画公開時に優先使用する再生リスト名またはID (未設定時は youtubePodcastName) */
+  youtubeDeepDivePlaylistName?: string;
   youtubeDefaultVisibility: YouTubeVisibility;
   youtubeHashtags: string;
   xAccountHandle: string;
@@ -385,6 +398,7 @@ export const DEFAULT_PUBLISH_SETTINGS: PublishSettings = {
   youtubeChannelName: '',
   youtubeChannelIdOrUrl: '',
   youtubePodcastName: '',
+  youtubeDeepDivePlaylistName: '',
   youtubeDefaultVisibility: 'unlisted',
   youtubeHashtags: '#agentCast #AIポッドキャスト #テックニュース',
   xAccountHandle: '',

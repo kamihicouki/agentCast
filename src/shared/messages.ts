@@ -119,7 +119,27 @@ export type RuntimeRequest =
       already: number;
       skipped: number;
       stage: string;
-    };
+    }
+  | {
+      type: 'OPEN_DEEP_DIVE_TAB';
+      episodeId?: string;
+      seedTabId?: number;
+      keyword?: string;
+    }
+  | { type: 'LIST_READABLE_TABS' }
+  | {
+      type: 'START_DEEP_DIVE_GENERATION';
+      keyword: string;
+      focusAngle?: string;
+      seedTabId?: number;
+    }
+  | { type: 'CREATE_DEMO_DEEP_DIVE' }
+  | {
+      type: 'SAVE_DEEP_DIVE_SCENESCRIPT';
+      episodeId: string;
+      sceneScript: unknown;
+    }
+  | { type: 'GET_DEEP_DIVE_JOB_STATUS' };
 
 export interface PendingPublishJob {
   id: string;

@@ -66,6 +66,37 @@ export async function generateScriptWithOpenAI(
   return parseGeneratedScriptJson(content, items, settings);
 }
 
+export async function generateMarkdownWithOpenAI(
+  prompt: string,
+  settings: ExtensionSettings
+): Promise<string> {
+  const apiKey = settings.openaiApiKey.trim();
+  if (!apiKey) throw new Error('OpenAI APIキーが未設定です。');
+  await requireDataConsent();
+  const response = await fetch('https://api.openai.com/v1/chat/completions', {
+    method: 'POST',
+    redirect: 'error',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
+    body: JSON.stringify({
+      model: settings.openaiModel.trim() || 'gpt-4o-mini',
+      store: false,
+      temperature: 0.35,
+      messages: [
+        { role: 'system', content: 'あなたはシニアエンジニア向けの技術調査アナリストです。' },
+        { role: 'user', content: prompt },
+      ],
+    }),
+  });
+  if (!response.ok) {
+    const errText = await response.text();
+    throw new Error(`OpenAI 技術調査エラー (${response.status}): ${errText.slice(0, 200)}`);
+  }
+  const data = await response.json();
+  const content: string = data?.choices?.[0]?.message?.content || '';
+  if (!content) throw new Error('OpenAI APIから空の調査レスポンスが返されました。');
+  return content;
+}
+
 export async function generateTextWithOpenAI(
   prompt: string,
   settings: ExtensionSettings

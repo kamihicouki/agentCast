@@ -249,11 +249,12 @@ function AgentCastStudio({ onRevokeConsent }: { onRevokeConsent?: () => Promise<
   }, []);
 
   const refreshData = useCallback(async () => {
-    const [eps, unread, savedSettings] = await Promise.all([
-      db.episodes.orderBy('createdAt').reverse().limit(30).toArray(),
+    const [rawEps, unread, savedSettings] = await Promise.all([
+      db.episodes.orderBy('createdAt').reverse().limit(50).toArray(),
       getUnreadQueue(500),
       getSettings(),
     ]);
+    const eps = rawEps.filter((e) => e.episodeKind !== 'deep_dive').slice(0, 30);
     setEpisodes(eps);
     setQueue(unread);
     setSettings(savedSettings);
@@ -311,9 +312,10 @@ function AgentCastStudio({ onRevokeConsent }: { onRevokeConsent?: () => Promise<
         void db.episodes
           .orderBy('createdAt')
           .reverse()
-          .limit(30)
+          .limit(50)
           .toArray()
-          .then((eps) => {
+          .then((rawEps) => {
+            const eps = rawEps.filter((e) => e.episodeKind !== 'deep_dive').slice(0, 30);
             setEpisodes(eps);
             if (typeof msg.episodeId === 'string' && eps.some((e) => e.id === msg.episodeId)) {
               setSelectedEpisodeId(msg.episodeId);
@@ -1052,6 +1054,41 @@ function AgentCastStudio({ onRevokeConsent }: { onRevokeConsent?: () => Promise<
                 );
               })}
             </div>
+            <button
+              id="btn-open-deepdive"
+              type="button"
+              className="header-deepdive-btn"
+              title="専用タブで Deep Dive 解説動画スタジオを開く"
+              aria-label="専用タブで Deep Dive 解説動画スタジオを開く"
+              onClick={() => {
+                void (async () => {
+                  try {
+                    const [activeTab] = await chrome.tabs
+                      .query({ active: true, currentWindow: true })
+                      .catch(() => []);
+                    const seedTabId =
+                      activeTab?.id && activeTab.url && /^https?:\/\//i.test(activeTab.url)
+                        ? activeTab.id
+                        : undefined;
+                    const res = (await chrome.runtime.sendMessage({
+                      type: 'OPEN_DEEP_DIVE_TAB',
+                      seedTabId,
+                    } satisfies RuntimeRequest)) as { ok?: boolean };
+                    if (res?.ok) return;
+                  } catch {
+                    // Fallback to direct tab open
+                  }
+                  const url = chrome.runtime.getURL('deepdive.html');
+                  if (chrome.tabs?.create) {
+                    void chrome.tabs.create({ url });
+                  } else {
+                    window.open(url, '_blank', 'noopener');
+                  }
+                })();
+              }}
+            >
+              動画深堀り
+            </button>
             <button
               id="btn-open-help"
               type="button"

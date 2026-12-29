@@ -225,7 +225,7 @@ function generateManifest() {
 
 function writeBuildMeta(buildId) {
   const hash = crypto.createHash('sha1');
-  for (const file of ['manifest.json', 'background.js', 'content.js', 'sidepanel.html', 'offscreen.html', 'help.html']) {
+  for (const file of ['manifest.json', 'background.js', 'content.js', 'sidepanel.html', 'deepdive.html', 'offscreen.html', 'help.html']) {
     const p = path.join(outDir, file);
     if (fs.existsSync(p)) {
       hash.update(fs.readFileSync(p));
@@ -287,6 +287,7 @@ async function buildOnce() {
       rollupOptions: {
         input: {
           sidepanel: path.resolve(rootDir, 'sidepanel.html'),
+          deepdive: path.resolve(rootDir, 'deepdive.html'),
           offscreen: path.resolve(rootDir, 'offscreen.html'),
           help: path.resolve(rootDir, 'help.html'),
         },
@@ -351,8 +352,13 @@ async function buildOnce() {
   writeIcons();
   generateManifest();
   const meta = writeBuildMeta(buildId);
+  if (buildTarget === 'main') {
+    const distMainDir = path.resolve(rootDir, 'dist/main');
+    fs.rmSync(distMainDir, { recursive: true, force: true });
+    fs.cpSync(outDir, distMainDir, { recursive: true });
+  }
   console.log(
-    `[agentCast] Built (${buildTarget}) -> dist/chrome-mv3 in ${Date.now() - t0}ms [buildId=${meta.buildId}]`
+    `[agentCast] Built (${buildTarget}) -> dist/chrome-mv3${buildTarget === 'main' ? ' & dist/main' : ''} in ${Date.now() - t0}ms [buildId=${meta.buildId}]`
   );
 }
 
@@ -384,7 +390,7 @@ if (isWatch) {
     }
   };
 
-  for (const watchTarget of ['src', 'sidepanel.html', 'offscreen.html', 'help.html']) {
+  for (const watchTarget of ['src', 'sidepanel.html', 'deepdive.html', 'offscreen.html', 'help.html']) {
     const absTarget = path.join(rootDir, watchTarget);
     if (!fs.existsSync(absTarget)) continue;
     fs.watch(absTarget, { recursive: fs.statSync(absTarget).isDirectory() }, (_event, filename) => {

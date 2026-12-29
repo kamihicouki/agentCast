@@ -14,8 +14,10 @@ export const AGENTCAST_NOTEBOOK_NAME = 'agentcast';
 export interface WebSessionPromptOptions {
   /** When provider is 'gemini', ensure this notebook exists and add the generated chat to it. */
   notebookName?: string;
-  /** When true, fast-completion requires podcast script keys ("chapters"/"turns") in the JSON. */
+  /** When true, fast-completion requires podcast/video script keys ("chapters"/"turns" or "scenes"/"beats"). */
   requireScriptKeys?: boolean;
+  /** Optional end-of-output sentinel token (e.g. <<<END_TECHNICAL_DOSSIER>>>) required for fast completion. */
+  requiredSentinel?: string;
   /** Optional progress callback invoked from the Service Worker polling loop. */
   onProgress?: (detail: string) => void;
 }
@@ -84,6 +86,12 @@ export function isAgentCastScriptText(text: string): boolean {
     text.includes('ポッドキャスト番組の構成作家') ||
     text.includes('ユーザーのフォロー中SNS・購読サイトから集めた未読アイテム一覧') ||
     text.includes('ラジオ番組台本をJSON形式で作成してください')
+  ) {
+    return true;
+  }
+  if (
+    text.includes('agentCast Deep Dive') ||
+    (text.includes('"scenes"') && text.includes('"beats"') && text.includes('"schemaVersion"'))
   ) {
     return true;
   }
@@ -506,6 +514,7 @@ export function runDomReadWebSessionState(
           const hasScriptKeys =
             Array.isArray(obj.chapters) ||
             Array.isArray(obj.turns) ||
+            (Array.isArray(obj.scenes) && Array.isArray(obj.beats)) ||
             hasWrappedChapters;
           return { complete: true, hasScriptKeys };
         }
@@ -2250,6 +2259,7 @@ export interface WebSessionPollDecisionInput {
   pollState: WebSessionPollState;
   initialCount: number;
   requireScriptKeys: boolean;
+  requiredSentinel?: string;
   stablePolls: number;
   elapsedMs: number;
 }
@@ -2264,7 +2274,15 @@ export function evaluateWebSessionPollDecision(input: WebSessionPollDecisionInpu
   effectiveText: string;
   shouldAccept: boolean;
 } {
-  const { provider, pollState, initialCount, requireScriptKeys, stablePolls, elapsedMs } = input;
+  const {
+    provider,
+    pollState,
+    initialCount,
+    requireScriptKeys,
+    requiredSentinel,
+    stablePolls,
+    elapsedMs,
+  } = input;
   const rawTxt = pollState.responseText || '';
 
   // On a brand-new Gemini chat (/app), ignore stray fallback text before a <model-response> mounts
@@ -2281,6 +2299,20 @@ export function evaluateWebSessionPollDecision(input: WebSessionPollDecisionInpu
 
   if (!rawTxt) {
     return { effectiveText: '', shouldAccept: false };
+  }
+
+  if (requiredSentinel) {
+    if (rawTxt.includes(requiredSentinel) && !pollState.isGenerating) {
+      if ((pollState.hasCompletionUi && stablePolls >= 1) || stablePolls >= 2) {
+        return { effectiveText: rawTxt, shouldAccept: true };
+      }
+    }
+    if (rawTxt.includes(requiredSentinel) && stablePolls >= 5) {
+      return { effectiveText: rawTxt, shouldAccept: true };
+    }
+    if (pollState.isGenerating || elapsedMs < 45_000 || stablePolls < 14) {
+      return { effectiveText: rawTxt, shouldAccept: false };
+    }
   }
 
   const meetsJsonRequirement =
@@ -2425,6 +2457,7 @@ export async function runPromptViaWebSession(
         pollState,
         initialCount: submitPayload.initialCount,
         requireScriptKeys: Boolean(options?.requireScriptKeys),
+        requiredSentinel: options?.requiredSentinel,
         stablePolls,
         elapsedMs,
       });
@@ -2473,6 +2506,7 @@ export async function runPromptViaWebSession(
         pollState,
         initialCount: submitPayload.initialCount,
         requireScriptKeys: Boolean(options?.requireScriptKeys),
+        requiredSentinel: options?.requiredSentinel,
         stablePolls,
         elapsedMs,
       });

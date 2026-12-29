@@ -234,6 +234,39 @@ export async function generateScriptWithGemini(
  * Generic JSON-mode request. `extraParts` lets callers attach e.g.
  * `{ fileData: { fileUri: 'https://www.youtube.com/watch?v=…' } }` for native video understanding.
  */
+export async function generateMarkdownWithGemini(
+  prompt: string,
+  settings: ExtensionSettings,
+  onProgress?: (detail: string) => void
+): Promise<string> {
+  const apiKey = settings.geminiApiKey.trim();
+  if (!apiKey) throw new Error('Gemini APIキーが未設定です。');
+  const model = settings.geminiModel.trim() || 'gemini-flash-latest';
+  await requireDataConsent();
+  const response = await fetchGeminiWithRetry(
+    `${GEMINI_API_BASE}/${encodeURIComponent(model)}:generateContent`,
+    {
+      method: 'POST',
+      redirect: 'error',
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+      body: JSON.stringify({
+        contents: [{ role: 'user', parts: [{ text: prompt }] }],
+        generationConfig: { temperature: 0.35 },
+      }),
+    },
+    {
+      timeoutMs: SCRIPT_TIMEOUT_MS,
+      maxRetries: 2,
+      onProgress,
+      context: 'Gemini 技術調査 (Stage 1)',
+    }
+  );
+  const data = await response.json();
+  const textOut = extractGeminiResponseText(data);
+  if (!textOut) throw new Error('Gemini APIから空の調査レスポンスが返されました。');
+  return textOut;
+}
+
 export async function generateTextWithGemini(
   prompt: string,
   settings: ExtensionSettings,
