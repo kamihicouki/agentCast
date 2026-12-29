@@ -173,4 +173,46 @@ describe('Deep Dive Video Studio — SceneScript schema, 2-stage prompts & rams-
     );
     expect(tsx.match(emojiPattern)).toBeNull();
   });
+
+  it('enforces unique sceneIds, non-empty monotonic chapters, safe null snapshot handling, and zero-drift chapter frame totals', () => {
+    const dup = createSampleDeepDiveScript('dd-dup');
+    dup.scenes.push({ ...dup.scenes[0] });
+    expect(validateSceneScript(dup).ok).toBe(false);
+
+    const nullSnap = createSampleDeepDiveScript('dd-null-snap');
+    const cm = nullSnap.scenes.find((s) => s.type === 'code_morph');
+    if (cm && cm.type === 'code_morph') {
+      (cm.snapshots as unknown[]) = [null];
+    }
+    const nullSnapRes = validateSceneScript(nullSnap);
+    expect(nullSnapRes.ok).toBe(false);
+
+    const outOfOrder = createSampleDeepDiveScript('dd-order');
+    const firstChId = outOfOrder.chapters[0].chapterId;
+    const secondChId = outOfOrder.chapters[1].chapterId;
+    outOfOrder.beats[0].chapterId = secondChId;
+    outOfOrder.beats[1].chapterId = firstChId;
+    expect(validateSceneScript(outOfOrder).ok).toBe(false);
+
+    // Zero rounding drift across 20 beats for a 200.3s chapter (expected exact 6009 frames at 30fps)
+    const driftSample = createSampleDeepDiveScript('dd-drift');
+    const ch0 = driftSample.chapters[0].chapterId;
+    const ch1 = driftSample.chapters[1].chapterId;
+    driftSample.chapters = [driftSample.chapters[0], driftSample.chapters[1]];
+    const templateBeat = driftSample.beats[0];
+    const secondTemplate = driftSample.beats.find((b) => b.chapterId === ch1) || driftSample.beats[2];
+    driftSample.beats = [
+      ...Array.from({ length: 20 }, (_, i) => ({
+        ...templateBeat,
+        beatId: `b-${i}`,
+        chapterId: ch0,
+      })),
+      { ...secondTemplate, beatId: 'b-end', chapterId: ch1 },
+    ];
+    const hydrated = hydrateSceneScriptTiming(driftSample, { [ch0]: 200.3, [ch1]: 10.0 });
+    const ch0Frames = hydrated.script.beats
+      .filter((b) => b.chapterId === ch0)
+      .reduce((sum, b) => sum + (b.timing?.durationInFrames || 0), 0);
+    expect(ch0Frames).toBe(Math.round(200.3 * 30));
+  });
 });

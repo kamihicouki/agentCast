@@ -3238,15 +3238,34 @@ async function saveEditedDeepDiveSceneScript(
   }
 
   const settings = await getSettings();
+  const draftChapters = convertSceneScriptToPodcastChapters(validated.data, settings);
+  const chapterDialogueSig = (ch?: (typeof draftChapters)[number]) =>
+    !ch
+      ? ''
+      : `${ch.id}::${ch.turns.map((t) => `${t.speaker}:${t.spokenText || t.text}`).join('|')}`;
+
   const audioRecords = await db.chapterAudio
     .where('episodeId')
     .equals(episodeId)
     .sortBy('chapterIndex');
+  const staleChapterKeys: string[] = [];
+  const validAudioIndices = new Set<number>();
   const chapterDurationsSec: Record<string, number> = {};
+
   audioRecords.forEach((rec) => {
-    const ch = validated.data.chapters[rec.chapterIndex];
-    if (ch && rec.durationSec > 0) {
-      chapterDurationsSec[ch.chapterId] = rec.durationSec;
+    const prevCh = existingEp.chapters[rec.chapterIndex];
+    const nextCh = draftChapters[rec.chapterIndex];
+    if (
+      prevCh &&
+      nextCh &&
+      chapterDialogueSig(prevCh) === chapterDialogueSig(nextCh)
+    ) {
+      validAudioIndices.add(rec.chapterIndex);
+      if (rec.durationSec > 0) {
+        chapterDurationsSec[nextCh.id] = rec.durationSec;
+      }
+    } else {
+      staleChapterKeys.push(rec.chapterKey);
     }
   });
 
@@ -3255,17 +3274,20 @@ async function saveEditedDeepDiveSceneScript(
     Object.keys(chapterDurationsSec).length > 0 ? chapterDurationsSec : undefined
   );
   const chapters = convertSceneScriptToPodcastChapters(hydrated.script, settings).map((ch, idx) => {
-    const hasAudio = audioRecords.some((r) => r.chapterIndex === idx);
+    const hasAudio = validAudioIndices.has(idx);
     const measuredSec = chapterDurationsSec[ch.id];
     return {
       ...ch,
       hasAudioBlob: hasAudio,
-      durationSec: measuredSec ? Math.round(measuredSec) : ch.durationSec,
+      durationSec: hasAudio && measuredSec ? Math.round(measuredSec) : ch.durationSec,
     };
   });
 
   const nowIso = new Date().toISOString();
-  await db.transaction('rw', db.episodes, db.deepDiveScripts, async () => {
+  await db.transaction('rw', [db.episodes, db.deepDiveScripts, db.chapterAudio], async () => {
+    if (staleChapterKeys.length > 0) {
+      await db.chapterAudio.bulkDelete(staleChapterKeys);
+    }
     await db.deepDiveScripts.put({
       ...existingDd,
       keyword: hydrated.script.episodeMeta.keyword,

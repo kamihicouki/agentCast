@@ -3,6 +3,7 @@ import {
   getSettings,
   saveSettings,
   type ChapterAudioRecord,
+  type DeepDiveScriptRecord,
 } from '../storage/db';
 import { requireDataConsent } from './data-consent';
 import { blobToBase64 } from './publish-utils';
@@ -39,6 +40,7 @@ export interface AgentCastBackupV1 {
   feedItems: FeedItem[];
   watchTargets: WatchTarget[];
   videoDigests: VideoDigest[];
+  deepDiveScripts?: DeepDiveScriptRecord[];
 }
 
 export interface ExportBackupOptions {
@@ -56,6 +58,7 @@ export interface BackupSummary {
   feedItems: number;
   watchTargets: number;
   videoDigests: number;
+  deepDiveScripts?: number;
   settingsRestored: boolean;
   settingsError?: string;
 }
@@ -208,6 +211,28 @@ function validateVideoDigestsArray(raw: unknown): VideoDigest[] {
   return raw as VideoDigest[];
 }
 
+function validateDeepDiveScriptsArray(raw: unknown): DeepDiveScriptRecord[] {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw)) {
+    throw new Error('バックアップ内の deepDiveScripts が配列ではありません。');
+  }
+  for (let i = 0; i < raw.length; i++) {
+    const item = raw[i];
+    if (
+      !isPlainRecord(item) ||
+      typeof item.episodeId !== 'string' ||
+      !item.episodeId.trim() ||
+      typeof item.keyword !== 'string' ||
+      !isPlainRecord(item.sceneScript)
+    ) {
+      throw new Error(
+        `バックアップ内の deepDiveScripts[${i}] の構造が不正です（episodeId / keyword / sceneScript が必要です）。`
+      );
+    }
+  }
+  return raw as unknown as DeepDiveScriptRecord[];
+}
+
 /**
  * Collects all user settings, episodes, optional audio blobs, feed items,
  * watch targets, and video digests into a portable JSON backup object.
@@ -220,7 +245,7 @@ export async function exportAgentCastBackup(
   const includeAudio = options.includeAudio !== false;
   const includeApiKeys = options.includeApiKeys === true;
 
-  const [rawSettings, episodes, audioRecords, feedItems, watchTargets, videoDigests] =
+  const [rawSettings, episodes, audioRecords, feedItems, watchTargets, videoDigests, deepDiveScripts] =
     await Promise.all([
       getSettings(),
       db.episodes.toArray(),
@@ -228,6 +253,7 @@ export async function exportAgentCastBackup(
       db.feedItems.toArray(),
       db.watchTargets.toArray(),
       db.videoDigests.toArray(),
+      db.deepDiveScripts ? db.deepDiveScripts.toArray() : Promise.resolve<DeepDiveScriptRecord[]>([]),
     ]);
 
   const settings: Partial<ExtensionSettings> = includeApiKeys
@@ -261,6 +287,7 @@ export async function exportAgentCastBackup(
     feedItems,
     watchTargets,
     videoDigests,
+    deepDiveScripts,
   };
 }
 
@@ -297,6 +324,7 @@ export function parseAgentCastBackupJson(jsonText: string): AgentCastBackupV1 {
     feedItems: validateFeedItemsArray(parsed.feedItems),
     watchTargets: validateWatchTargetsArray(parsed.watchTargets),
     videoDigests: validateVideoDigestsArray(parsed.videoDigests),
+    deepDiveScripts: validateDeepDiveScriptsArray(parsed.deepDiveScripts),
   };
 }
 
@@ -327,9 +355,10 @@ export async function importAgentCastBackup(
     });
   }
 
+  const deepDiveScripts = backup.deepDiveScripts || [];
   await db.transaction(
     'rw',
-    [db.episodes, db.chapterAudio, db.feedItems, db.watchTargets, db.videoDigests],
+    [db.episodes, db.chapterAudio, db.feedItems, db.watchTargets, db.videoDigests, ...(db.deepDiveScripts ? [db.deepDiveScripts] : [])],
     async () => {
       if (mode === 'replace') {
         await Promise.all([
@@ -338,6 +367,7 @@ export async function importAgentCastBackup(
           db.feedItems.clear(),
           db.watchTargets.clear(),
           db.videoDigests.clear(),
+          ...(db.deepDiveScripts ? [db.deepDiveScripts.clear()] : []),
         ]);
       }
 
@@ -355,6 +385,9 @@ export async function importAgentCastBackup(
       }
       if (backup.videoDigests.length > 0) {
         await db.videoDigests.bulkPut(backup.videoDigests);
+      }
+      if (deepDiveScripts.length > 0 && db.deepDiveScripts) {
+        await db.deepDiveScripts.bulkPut(deepDiveScripts);
       }
     }
   );
@@ -382,6 +415,7 @@ export async function importAgentCastBackup(
     feedItems: backup.feedItems.length,
     watchTargets: backup.watchTargets.length,
     videoDigests: backup.videoDigests.length,
+    deepDiveScripts: deepDiveScripts.length,
     settingsRestored,
     ...(settingsError ? { settingsError } : {}),
   };

@@ -99,6 +99,7 @@ function DeepDiveStudio() {
   const [recordsMap, setRecordsMap] = useState<Record<string, DeepDiveScriptRecord>>({});
   const [selectedEpisodeId, setSelectedEpisodeId] = useState<string | null>(null);
   const [audioRecords, setAudioRecords] = useState<ChapterAudioRecord[]>([]);
+  const [audioRefreshSeq, setAudioRefreshSeq] = useState<number>(0);
 
   // Research form state
   const [keyword, setKeyword] = useState<string>('');
@@ -159,9 +160,8 @@ function DeepDiveStudio() {
   }, []);
 
   const refreshAll = useCallback(async (preferEpisodeId?: string) => {
-    const [savedSettings, allEps, allDd] = await Promise.all([
+    const [savedSettings, allDd] = await Promise.all([
       getSettings(),
-      db.episodes.orderBy('createdAt').reverse().limit(60).toArray(),
       db.deepDiveScripts.toArray(),
     ]);
     setSettings(savedSettings);
@@ -171,8 +171,20 @@ function DeepDiveStudio() {
     });
     setRecordsMap(ddMap);
 
-    const ddEps = allEps.filter((e) => e.episodeKind === 'deep_dive' || Boolean(ddMap[e.id]));
+    const ddEps = await db.episodes
+      .orderBy('createdAt')
+      .reverse()
+      .filter((e) => e.episodeKind === 'deep_dive' || Boolean(ddMap[e.id]))
+      .limit(60)
+      .toArray();
+    if (preferEpisodeId && !ddEps.some((e) => e.id === preferEpisodeId)) {
+      const explicitEp = await db.episodes.get(preferEpisodeId);
+      if (explicitEp && (explicitEp.episodeKind === 'deep_dive' || Boolean(ddMap[explicitEp.id]))) {
+        ddEps.unshift(explicitEp);
+      }
+    }
     setEpisodes(ddEps);
+    setAudioRefreshSeq((n) => n + 1);
 
     if (ddEps.length === 0 && !demoBootstrappedRef.current) {
       demoBootstrappedRef.current = true;
@@ -250,7 +262,11 @@ function DeepDiveStudio() {
         }
         void refreshTabs();
       } else if (msg?.type === 'PUBLISH_STATUS' && msg.status) {
-        setPublishStatus(msg.status as PublishPipelineStatus);
+        const nextStatus = msg.status as PublishPipelineStatus;
+        setPublishStatus(nextStatus);
+        if (!nextStatus.running && nextStatus.error) {
+          setErrorMsg(nextStatus.error);
+        }
       }
     };
 
@@ -258,22 +274,33 @@ function DeepDiveStudio() {
     return () => chrome.runtime.onMessage.removeListener(onMsg);
   }, [refreshAll, refreshTabs, showToast]);
 
-  // Load chapter audio blobs whenever selectedEpisodeId changes
+  // Reset playback & frame cursor only when switching to a different episode
   useEffect(() => {
     stopPlayback();
     setCurrentFrame(0);
+  }, [selectedEpisodeId]);
+
+  // Reload chapter audio blobs when episode changes OR background TTS finishes updating audio
+  useEffect(() => {
     if (!selectedEpisodeId) {
       setAudioRecords([]);
       return;
     }
+    let cancelled = false;
+    const targetEpisodeId = selectedEpisodeId;
     void db.chapterAudio
       .where('episodeId')
-      .equals(selectedEpisodeId)
+      .equals(targetEpisodeId)
       .sortBy('chapterIndex')
       .then((recs) => {
-        setAudioRecords(recs);
+        if (!cancelled) {
+          setAudioRecords(recs);
+        }
       });
-  }, [selectedEpisodeId]);
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedEpisodeId, audioRefreshSeq]);
 
   const selectedEpisode = useMemo(
     () => episodes.find((e) => e.id === selectedEpisodeId) || episodes[0] || null,
@@ -397,6 +424,31 @@ function DeepDiveStudio() {
     [webSpeechEnabled, audioRecords.length, hydratedBundle, playbackSpeed]
   );
 
+  const playbackSpeedRef = useRef<number>(playbackSpeed);
+  useEffect(() => {
+    playbackSpeedRef.current = playbackSpeed;
+    if (audioElRef.current) {
+      audioElRef.current.playbackRate = playbackSpeed;
+    }
+  }, [playbackSpeed]);
+
+  const speakBeatIfNeededRef = useRef(speakBeatIfNeeded);
+  useEffect(() => {
+    speakBeatIfNeededRef.current = speakBeatIfNeeded;
+  }, [speakBeatIfNeeded]);
+
+  useEffect(() => {
+    if (!webSpeechEnabled && typeof window.speechSynthesis !== 'undefined') {
+      window.speechSynthesis.cancel();
+    }
+  }, [webSpeechEnabled]);
+
+  useEffect(() => {
+    return () => {
+      stopPlayback();
+    };
+  }, [stopPlayback]);
+
   const playAudioChapterAt = useCallback(
     async (chapterIdx: number, offsetRatio = 0) => {
       const rec = audioRecords.find((r) => r.chapterIndex === chapterIdx);
@@ -407,7 +459,7 @@ function DeepDiveStudio() {
       activeChapterUrlRef.current = url;
       activeAudioChapterIdxRef.current = chapterIdx;
       audio.src = url;
-      audio.playbackRate = playbackSpeed;
+      audio.playbackRate = playbackSpeedRef.current;
 
       await new Promise<void>((resolve) => {
         const onLoaded = () => {
@@ -418,13 +470,56 @@ function DeepDiveStudio() {
         window.setTimeout(onLoaded, 300);
       });
 
+      if (activeChapterUrlRef.current !== url) return true;
       if (offsetRatio > 0 && Number.isFinite(audio.duration) && audio.duration > 0) {
         audio.currentTime = Math.min(audio.duration - 0.05, audio.duration * offsetRatio);
       }
+      if (activeChapterUrlRef.current !== url) return true;
       await audio.play();
       return true;
     },
-    [audioRecords, playbackSpeed, revokeAudioUrl]
+    [audioRecords, revokeAudioUrl]
+  );
+
+  const startFrameTimerLoop = useCallback(
+    (fromFrame: number, stopAtFrame?: number) => {
+      if (!hydratedBundle) return;
+      if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+      activeAudioChapterIdxRef.current = -1;
+      lastTickRef.current = performance.now();
+      let localFrame = fromFrame;
+      speakBeatIfNeededRef.current(localFrame);
+
+      const tick = (now: number) => {
+        const fps = hydratedBundle.script.episodeMeta.fps || 30;
+        const dt = Math.min(0.1, Math.max(0, (now - lastTickRef.current) / 1000));
+        lastTickRef.current = now;
+        localFrame += dt * fps * playbackSpeedRef.current;
+
+        if (typeof stopAtFrame === 'number' && localFrame >= stopAtFrame) {
+          const resumeCh = chapterFrameRanges.find((r) => r.startFrame >= stopAtFrame);
+          if (resumeCh && audioRecords.some((a) => a.chapterIndex === resumeCh.chapterIndex)) {
+            rafRef.current = null;
+            setCurrentFrame(resumeCh.startFrame);
+            void playAudioChapterAt(resumeCh.chapterIndex, 0).then((ok) => {
+              if (!ok) startFrameTimerLoop(resumeCh.startFrame);
+            }).catch(() => startFrameTimerLoop(resumeCh.startFrame));
+            return;
+          }
+        }
+
+        if (localFrame >= hydratedBundle.totalFrames) {
+          setCurrentFrame(hydratedBundle.totalFrames - 1);
+          stopPlayback();
+          return;
+        }
+        setCurrentFrame(localFrame);
+        speakBeatIfNeededRef.current(localFrame);
+        rafRef.current = requestAnimationFrame(tick);
+      };
+      rafRef.current = requestAnimationFrame(tick);
+    },
+    [hydratedBundle, chapterFrameRanges, audioRecords, playAudioChapterAt, stopPlayback]
   );
 
   // Playback loop (supports both real synthesized chapterAudio blobs AND frame-timer / Web Speech)
@@ -436,52 +531,29 @@ function DeepDiveStudio() {
       setCurrentFrame(safeStart);
       setIsPlaying(true);
 
-      if (audioRecords.length > 0) {
-        const chRange =
-          chapterFrameRanges.find(
-            (r) => safeStart >= r.startFrame && safeStart < r.endFrame
-          ) || chapterFrameRanges[0];
-        if (chRange) {
-          const ratio = (safeStart - chRange.startFrame) / Math.max(1, chRange.frames);
-          try {
-            const ok = await playAudioChapterAt(chRange.chapterIndex, ratio);
-            if (ok) return;
-          } catch {
-            // Fall back to frame timer
-          }
+      const chRange =
+        chapterFrameRanges.find((r) => safeStart >= r.startFrame && safeStart < r.endFrame) ||
+        chapterFrameRanges[0];
+      if (audioRecords.length > 0 && chRange) {
+        const ratio = (safeStart - chRange.startFrame) / Math.max(1, chRange.frames);
+        try {
+          const ok = await playAudioChapterAt(chRange.chapterIndex, ratio);
+          if (ok) return;
+        } catch {
+          // Fall back to frame timer for this chapter
         }
+        startFrameTimerLoop(safeStart, chRange.endFrame);
+        return;
       }
 
-      // Frame timer loop (used when no cloud TTS audio blobs exist)
-      if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
-      lastTickRef.current = performance.now();
-      let localFrame = safeStart;
-      speakBeatIfNeeded(localFrame);
-
-      const tick = (now: number) => {
-        const fps = hydratedBundle.script.episodeMeta.fps || 30;
-        const dt = Math.min(0.1, Math.max(0, (now - lastTickRef.current) / 1000));
-        lastTickRef.current = now;
-        localFrame += dt * fps * playbackSpeed;
-        if (localFrame >= hydratedBundle.totalFrames) {
-          setCurrentFrame(hydratedBundle.totalFrames - 1);
-          stopPlayback();
-          return;
-        }
-        setCurrentFrame(localFrame);
-        speakBeatIfNeeded(localFrame);
-        rafRef.current = requestAnimationFrame(tick);
-      };
-      rafRef.current = requestAnimationFrame(tick);
+      startFrameTimerLoop(safeStart);
     },
     [
       hydratedBundle,
       audioRecords.length,
       chapterFrameRanges,
       playAudioChapterAt,
-      playbackSpeed,
-      speakBeatIfNeeded,
-      stopPlayback,
+      startFrameTimerLoop,
     ]
   );
 
@@ -504,7 +576,20 @@ function DeepDiveStudio() {
     const onEnded = () => {
       const nextCh = activeAudioChapterIdxRef.current + 1;
       if (nextCh < chapterFrameRanges.length) {
-        void playAudioChapterAt(nextCh, 0).catch(() => stopPlayback());
+        const nextRange = chapterFrameRanges[nextCh];
+        void playAudioChapterAt(nextCh, 0)
+          .then((ok) => {
+            if (!ok && nextRange) {
+              startFrameTimerLoop(nextRange.startFrame, nextRange.endFrame);
+            }
+          })
+          .catch(() => {
+            if (nextRange) {
+              startFrameTimerLoop(nextRange.startFrame, nextRange.endFrame);
+            } else {
+              stopPlayback();
+            }
+          });
       } else if (hydratedBundle) {
         setCurrentFrame(hydratedBundle.totalFrames - 1);
         stopPlayback();
@@ -517,7 +602,14 @@ function DeepDiveStudio() {
       audio.removeEventListener('timeupdate', onTimeUpdate);
       audio.removeEventListener('ended', onEnded);
     };
-  }, [isPlaying, chapterFrameRanges, playAudioChapterAt, stopPlayback, hydratedBundle]);
+  }, [
+    isPlaying,
+    chapterFrameRanges,
+    playAudioChapterAt,
+    startFrameTimerLoop,
+    stopPlayback,
+    hydratedBundle,
+  ]);
 
   const currentBeatIndex = useMemo(() => {
     if (!hydratedBundle) return 0;
@@ -552,16 +644,23 @@ function DeepDiveStudio() {
   // Keyboard shortcuts
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase() || '';
+      const targetEl = e.target as HTMLElement | null;
+      const tag = targetEl?.tagName?.toLowerCase() || '';
       if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+      const isInteractive = Boolean(
+        targetEl?.closest('button, a[href], summary, [role="button"], [contenteditable="true"]')
+      );
       if (e.code === 'Space') {
+        if (isInteractive) return;
         e.preventDefault();
         if (isPlaying) stopPlayback();
         else void startPlaybackFromFrame(currentFrame);
       } else if (e.code === 'ArrowRight') {
+        if (isInteractive) return;
         e.preventDefault();
         seekToBeat(currentBeatIndex + 1);
       } else if (e.code === 'ArrowLeft') {
+        if (isInteractive) return;
         e.preventDefault();
         seekToBeat(currentBeatIndex - 1);
       }
@@ -578,6 +677,24 @@ function DeepDiveStudio() {
       return;
     }
     const parsedSeed = seedTabId ? Number.parseInt(seedTabId, 10) : undefined;
+    if (Number.isFinite(parsedSeed)) {
+      const matchedTab = readableTabs.find((t) => t.id === parsedSeed);
+      const tabUrl =
+        matchedTab?.url ||
+        (await chrome.tabs
+          .get(parsedSeed!)
+          .then((t) => t.url || '')
+          .catch(() => ''));
+      if (tabUrl && /^https?:\/\//i.test(tabUrl)) {
+        const permOk = await ensureHostPermissionsForUrls([tabUrl]);
+        if (!permOk) {
+          setErrorMsg(
+            '選択した参照シードタブへの読み取り権限が許可されませんでした。権限を許可するか「指定なし」を選択してください。'
+          );
+          return;
+        }
+      }
+    }
     const res = (await chrome.runtime.sendMessage({
       type: 'START_DEEP_DIVE_GENERATION',
       keyword: keyword.trim(),
@@ -665,8 +782,11 @@ function DeepDiveStudio() {
         ...hydratedBundle.script,
         episodeMeta: { ...hydratedBundle.script.episodeMeta, theme: videoTheme },
       };
-      const out = await renderDeepDiveToMp4(selectedEpisode, scriptWithTheme, (m) =>
-        setExportMsg(m)
+      const out = await renderDeepDiveToMp4(
+        selectedEpisode,
+        scriptWithTheme,
+        (m) => setExportMsg(m),
+        { forceQuoteFallback }
       );
       const url = URL.createObjectURL(out.blob);
       const a = document.createElement('a');
@@ -688,7 +808,13 @@ function DeepDiveStudio() {
     setErrorMsg('');
     setIsExporting(true);
     try {
-      const { blob, fileName } = await renderDeepDiveThumbnailPng(hydratedBundle.script);
+      const scriptWithTheme: SceneScript = {
+        ...hydratedBundle.script,
+        episodeMeta: { ...hydratedBundle.script.episodeMeta, theme: videoTheme },
+      };
+      const { blob, fileName } = await renderDeepDiveThumbnailPng(scriptWithTheme, {
+        forceQuoteFallback,
+      });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;

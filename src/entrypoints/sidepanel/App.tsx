@@ -249,12 +249,16 @@ function AgentCastStudio({ onRevokeConsent }: { onRevokeConsent?: () => Promise<
   }, []);
 
   const refreshData = useCallback(async () => {
-    const [rawEps, unread, savedSettings] = await Promise.all([
-      db.episodes.orderBy('createdAt').reverse().limit(50).toArray(),
+    const [eps, unread, savedSettings] = await Promise.all([
+      db.episodes
+        .orderBy('createdAt')
+        .reverse()
+        .filter((e) => e.episodeKind !== 'deep_dive')
+        .limit(30)
+        .toArray(),
       getUnreadQueue(500),
       getSettings(),
     ]);
-    const eps = rawEps.filter((e) => e.episodeKind !== 'deep_dive').slice(0, 30);
     setEpisodes(eps);
     setQueue(unread);
     setSettings(savedSettings);
@@ -312,10 +316,10 @@ function AgentCastStudio({ onRevokeConsent }: { onRevokeConsent?: () => Promise<
         void db.episodes
           .orderBy('createdAt')
           .reverse()
-          .limit(50)
+          .filter((e) => e.episodeKind !== 'deep_dive')
+          .limit(30)
           .toArray()
-          .then((rawEps) => {
-            const eps = rawEps.filter((e) => e.episodeKind !== 'deep_dive').slice(0, 30);
+          .then((eps) => {
             setEpisodes(eps);
             if (typeof msg.episodeId === 'string' && eps.some((e) => e.id === msg.episodeId)) {
               setSelectedEpisodeId(msg.episodeId);
@@ -1062,11 +1066,12 @@ function AgentCastStudio({ onRevokeConsent }: { onRevokeConsent?: () => Promise<
               aria-label="専用タブで Deep Dive 解説動画スタジオを開く"
               onClick={() => {
                 void (async () => {
+                  let seedTabId: number | undefined;
                   try {
                     const [activeTab] = await chrome.tabs
                       .query({ active: true, currentWindow: true })
                       .catch(() => []);
-                    const seedTabId =
+                    seedTabId =
                       activeTab?.id && activeTab.url && /^https?:\/\//i.test(activeTab.url)
                         ? activeTab.id
                         : undefined;
@@ -1078,7 +1083,9 @@ function AgentCastStudio({ onRevokeConsent }: { onRevokeConsent?: () => Promise<
                   } catch {
                     // Fallback to direct tab open
                   }
-                  const url = chrome.runtime.getURL('deepdive.html');
+                  const url = chrome.runtime.getURL(
+                    seedTabId ? `deepdive.html?seedTabId=${seedTabId}` : 'deepdive.html'
+                  );
                   if (chrome.tabs?.create) {
                     void chrome.tabs.create({ url });
                   } else {

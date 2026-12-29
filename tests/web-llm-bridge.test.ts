@@ -419,4 +419,115 @@ describe('Web session DOM submit & state reader (Gemini / ChatGPT)', () => {
     expect(realScript.shouldAccept).toBe(true);
     expect(realScript.effectiveText).toBe(SAMPLE_SCRIPT_JSON);
   });
+
+  it('ignores idle .stop-icon children inside Gemini Send/Mic buttons and Neon overlays (regression for false verified=true, gen=true, think=true)', async () => {
+    let micClicked = false;
+    let sendClicked = false;
+    document.body.innerHTML = `
+      <main>
+        <input-area-v2>
+          <rich-textarea>
+            <div class="ql-editor ql-blank" contenteditable="true" role="textbox"></div>
+          </rich-textarea>
+          <button class="send-button" aria-label="音声入力">
+            <mat-icon fonticon="mic">mic</mat-icon>
+            <span class="stop-icon"></span>
+          </button>
+        </input-area-v2>
+      </main>
+      <div class="cdk-overlay-container">
+        <div role="alert" data-test-id="background-task-toast">
+          <button aria-label="停止"><span class="stop-icon"></span></button>
+        </div>
+      </div>
+    `;
+
+    // 1. State reader on idle /app MUST NOT report gen=true or think=true from idle .stop-icon or Neon toast
+    const idleState = runDomReadWebSessionState('gemini', 0, '');
+    expect(idleState.ok).toBe(true);
+    expect(idleState.isGenerating).toBe(false);
+    expect(idleState.isThinking).toBe(false);
+    expect(idleState.debugInfo).toContain('gen=false');
+    expect(idleState.debugInfo).toContain('think=false');
+
+    // 2. Submit must wait for Mic -> Send flip on input event, never click while in Mic state, and verify honest dispatch
+    const editor = document.querySelector<HTMLElement>('.ql-editor')!;
+    const btn = document.querySelector<HTMLButtonElement>('button.send-button')!;
+    editor.addEventListener('input', () => {
+      setTimeout(() => {
+        btn.setAttribute('aria-label', 'プロンプトを送信');
+        const icon = btn.querySelector('mat-icon')!;
+        icon.setAttribute('fonticon', 'send');
+        icon.textContent = 'send';
+      }, 20);
+    });
+    btn.addEventListener('click', () => {
+      if (btn.getAttribute('aria-label') === '音声入力') {
+        micClicked = true;
+      } else {
+        sendClicked = true;
+        editor.textContent = '';
+      }
+    });
+
+    const submitRes = await runDomSubmitPromptInWebSession('gemini', 'qwen4, gemma4, local llm');
+    expect(submitRes.ok).toBe(true);
+    expect(micClicked).toBe(false);
+    expect(sendClicked).toBe(true);
+    expect(editor.classList.contains('ql-blank')).toBe(false);
+    expect(submitRes.submitMethod).toBe('button');
+    expect(submitRes.submitVerified).toBe(true);
+  });
+
+  it('does not falsely report submitVerified=true from .stop-icon inside an idle Send button and escalates to Enter key', async () => {
+    let enterKeyDispatched = false;
+    document.body.innerHTML = `
+      <main>
+        <input-area-v2>
+          <rich-textarea>
+            <div class="ql-editor ql-blank" contenteditable="true" role="textbox"></div>
+          </rich-textarea>
+          <button class="send-button" aria-label="プロンプトを送信">
+            <mat-icon fonticon="send">send</mat-icon>
+            <span class="stop-icon"></span>
+          </button>
+        </input-area-v2>
+      </main>
+    `;
+
+    const editor = document.querySelector<HTMLElement>('.ql-editor')!;
+    editor.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') {
+        enterKeyDispatched = true;
+        editor.textContent = '';
+      }
+    });
+
+    const res = await runDomSubmitPromptInWebSession('gemini', 'Enterフォールバック検証プロンプト');
+    expect(res.ok).toBe(true);
+    expect(enterKeyDispatched).toBe(true);
+    expect(res.submitVerified).toBe(true);
+  });
+
+  it('prioritizes full Markdown dossier containing requiredSentinel over embedded JSON code blocks', () => {
+    document.body.innerHTML = `
+      <main>
+        <model-response>
+          <message-content class="model-response-text">
+            <div class="markdown">
+              <h1>Technical Dossier: Local LLM</h1>
+              <pre><code>{"quantization": "Q4_K_M", "vramGb": 16}</code></pre>
+              <p>結論: KVキャッシュ量子化との併用を推奨。</p>
+              <p>&lt;&lt;&lt;END_TECHNICAL_DOSSIER&gt;&gt;&gt;</p>
+            </div>
+          </message-content>
+        </model-response>
+      </main>
+    `;
+
+    const state = runDomReadWebSessionState('gemini', 0, '', '<<<END_TECHNICAL_DOSSIER>>>');
+    expect(state.ok).toBe(true);
+    expect(state.responseText).toContain('Technical Dossier: Local LLM');
+    expect(state.responseText).toContain('<<<END_TECHNICAL_DOSSIER>>>');
+  });
 });

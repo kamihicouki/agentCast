@@ -307,20 +307,29 @@ export function validateSceneScript(
     if (!isNonEmptyString(s?.refId)) {
       issues.push(`sources[${idx}].refId is required.`);
     } else {
-      sourceIds.add(s.refId);
+      const refId = s.refId.trim();
+      if (sourceIds.has(refId)) {
+        issues.push(`Duplicate source refId "${refId}" at sources[${idx}].`);
+      }
+      sourceIds.add(refId);
     }
     if (!isNonEmptyString(s?.title)) issues.push(`sources[${idx}].title is required.`);
-    if (!isNonEmptyString(s?.url) || !/^https?:\/\//i.test(s.url)) {
+    if (!isNonEmptyString(s?.url) || !/^https?:\/\//i.test(s.url.trim())) {
       issues.push(`sources[${idx}].url must be a valid http(s) URL.`);
     }
   });
 
-  const chapterIds = new Set<string>();
+  const chapterIndexMap = new Map<string, number>();
   chapters.forEach((c: Record<string, unknown>, idx: number) => {
     if (!isNonEmptyString(c?.chapterId)) {
       issues.push(`chapters[${idx}].chapterId is required.`);
     } else {
-      chapterIds.add(c.chapterId);
+      const chId = c.chapterId.trim();
+      if (chapterIndexMap.has(chId)) {
+        issues.push(`Duplicate chapterId "${chId}" at chapters[${idx}].`);
+      } else {
+        chapterIndexMap.set(chId, idx);
+      }
     }
     if (!isNonEmptyString(c?.title)) {
       issues.push(`chapters[${idx}].title is required.`);
@@ -328,14 +337,20 @@ export function validateSceneScript(
   });
 
   const sceneMap = new Map<string, SceneDefinition>();
+  const normalizedScenes: SceneDefinition[] = [];
   scenes.forEach((scRaw: unknown, idx: number) => {
-    if (!scRaw || typeof scRaw !== 'object') {
+    if (!scRaw || typeof scRaw !== 'object' || Array.isArray(scRaw)) {
       issues.push(`scenes[${idx}] must be an object.`);
       return;
     }
     const sc = scRaw as Record<string, unknown>;
     if (!isNonEmptyString(sc.sceneId)) {
       issues.push(`scenes[${idx}].sceneId is required.`);
+      return;
+    }
+    const sceneId = sc.sceneId.trim();
+    if (sceneMap.has(sceneId)) {
+      issues.push(`Duplicate sceneId "${sceneId}" at scenes[${idx}].`);
       return;
     }
     const type = sc.type as ScenePrimitiveType;
@@ -346,100 +361,208 @@ export function validateSceneScript(
       type !== 'tradeoff_matrix' &&
       type !== 'trace_log'
     ) {
-      issues.push(`Scene "${sc.sceneId}" has unsupported type "${String(sc.type)}".`);
+      issues.push(`Scene "${sceneId}" has unsupported type "${String(sc.type)}".`);
       return;
     }
 
+    const issueCountBeforeScene = issues.length;
     if (type === 'arch_flow') {
+      if (!isNonEmptyString(sc.title)) {
+        issues.push(`ArchFlow scene "${sceneId}" requires title.`);
+      }
       const nodes = Array.isArray(sc.nodes) ? sc.nodes : [];
+      if (!Array.isArray(sc.edges)) {
+        issues.push(`ArchFlow scene "${sceneId}" requires edges[] array.`);
+      }
       const edges = Array.isArray(sc.edges) ? sc.edges : [];
       if (nodes.length < 2 || nodes.length > 8) {
-        issues.push(`ArchFlow scene "${sc.sceneId}" must have 2..8 nodes (got ${nodes.length}).`);
+        issues.push(`ArchFlow scene "${sceneId}" must have 2..8 nodes (got ${nodes.length}).`);
       }
-      const nodeIds = new Set(nodes.map((n: Record<string, unknown>) => String(n?.nodeId || '')));
-      edges.forEach((e: Record<string, unknown>, ei: number) => {
-        if (!nodeIds.has(String(e?.from || '')) || !nodeIds.has(String(e?.to || ''))) {
+      const nodeIds = new Set<string>();
+      nodes.forEach((n: unknown, ni: number) => {
+        if (!n || typeof n !== 'object') {
+          issues.push(`ArchFlow scene "${sceneId}" nodes[${ni}] must be an object.`);
+          return;
+        }
+        const nr = n as Record<string, unknown>;
+        if (!isNonEmptyString(nr.nodeId) || !isNonEmptyString(nr.label)) {
+          issues.push(`ArchFlow scene "${sceneId}" nodes[${ni}] requires nodeId and label.`);
+          return;
+        }
+        nodeIds.add(nr.nodeId.trim());
+      });
+      edges.forEach((e: unknown, ei: number) => {
+        if (!e || typeof e !== 'object') {
+          issues.push(`ArchFlow scene "${sceneId}" edges[${ei}] must be an object.`);
+          return;
+        }
+        const er = e as Record<string, unknown>;
+        const fromId = isNonEmptyString(er.from) ? er.from.trim() : '';
+        const toId = isNonEmptyString(er.to) ? er.to.trim() : '';
+        if (!nodeIds.has(fromId) || !nodeIds.has(toId)) {
           issues.push(
-            `ArchFlow scene "${sc.sceneId}" edges[${ei}] references unknown nodeId (${String(e?.from)} -> ${String(e?.to)}).`
+            `ArchFlow scene "${sceneId}" edges[${ei}] references unknown nodeId (${String(er.from)} -> ${String(er.to)}).`
           );
         }
       });
     } else if (type === 'code_morph') {
+      if (!isNonEmptyString(sc.filePath)) {
+        issues.push(`CodeMorph scene "${sceneId}" requires filePath.`);
+      }
+      if (!isNonEmptyString(sc.language)) {
+        issues.push(`CodeMorph scene "${sceneId}" requires language string.`);
+      }
       const snaps = Array.isArray(sc.snapshots) ? sc.snapshots : [];
       if (snaps.length === 0) {
-        issues.push(`CodeMorph scene "${sc.sceneId}" must have at least 1 snapshot.`);
+        issues.push(`CodeMorph scene "${sceneId}" must have at least 1 snapshot.`);
       }
-      snaps.forEach((snap: Record<string, unknown>, si: number) => {
-        if (!isNonEmptyString(snap?.snapshotId)) {
-          issues.push(`CodeMorph scene "${sc.sceneId}" snapshots[${si}].snapshotId is required.`);
+      snaps.forEach((snapRaw: unknown, si: number) => {
+        if (!snapRaw || typeof snapRaw !== 'object') {
+          issues.push(`CodeMorph scene "${sceneId}" snapshots[${si}] must be an object.`);
+          return;
         }
-        const code = typeof snap?.code === 'string' ? snap.code : '';
-        const lines = code.split(/\r?\n/);
+        const snap = snapRaw as Record<string, unknown>;
+        if (!isNonEmptyString(snap.snapshotId)) {
+          issues.push(`CodeMorph scene "${sceneId}" snapshots[${si}].snapshotId is required.`);
+        }
+        if (typeof snap.code !== 'string') {
+          issues.push(`CodeMorph scene "${sceneId}" snapshots[${si}].code must be a string.`);
+          return;
+        }
+        const lines = snap.code.split(/\r?\n/);
         if (lines.length > MAX_CODE_LINES) {
           issues.push(
-            `CodeMorph scene "${sc.sceneId}" snapshot "${String(snap?.snapshotId)}" has ${lines.length} lines (max ${MAX_CODE_LINES}).`
+            `CodeMorph scene "${sceneId}" snapshot "${String(snap.snapshotId)}" has ${lines.length} lines (max ${MAX_CODE_LINES}).`
           );
         }
         lines.forEach((ln, li) => {
           if (ln.length > MAX_CODE_LINE_CHARS) {
             issues.push(
-              `CodeMorph scene "${sc.sceneId}" snapshot "${String(snap?.snapshotId)}" line ${li + 1} is ${ln.length} chars (max ${MAX_CODE_LINE_CHARS}).`
+              `CodeMorph scene "${sceneId}" snapshot "${String(snap.snapshotId)}" line ${li + 1} is ${ln.length} chars (max ${MAX_CODE_LINE_CHARS}).`
             );
           }
         });
       });
     } else if (type === 'source_spotlight') {
-      if (!isNonEmptyString(sc.sourceRefId) || !sourceIds.has(sc.sourceRefId)) {
+      const srcRef = isNonEmptyString(sc.sourceRefId) ? sc.sourceRefId.trim() : '';
+      if (!srcRef || !sourceIds.has(srcRef)) {
         issues.push(
-          `SourceSpotlight scene "${sc.sceneId}" references unknown sourceRefId "${String(sc.sourceRefId)}".`
+          `SourceSpotlight scene "${sceneId}" references unknown sourceRefId "${String(sc.sourceRefId)}".`
         );
       }
       if (!isNonEmptyString(sc.verbatimQuote)) {
-        issues.push(`SourceSpotlight scene "${sc.sceneId}" requires verbatimQuote.`);
+        issues.push(`SourceSpotlight scene "${sceneId}" requires verbatimQuote.`);
       }
     } else if (type === 'tradeoff_matrix') {
       const headers = Array.isArray(sc.optionHeaders) ? sc.optionHeaders : [];
       const rows = Array.isArray(sc.rows) ? sc.rows : [];
       if (headers.length < 2 || headers.length > 4) {
         issues.push(
-          `TradeoffMatrix scene "${sc.sceneId}" optionHeaders must have 2..4 columns (got ${headers.length}).`
+          `TradeoffMatrix scene "${sceneId}" optionHeaders must have 2..4 columns (got ${headers.length}).`
         );
       }
-      rows.forEach((r: Record<string, unknown>) => {
-        const cells = Array.isArray(r?.cells) ? r.cells : [];
+      if (rows.length === 0) {
+        issues.push(`TradeoffMatrix scene "${sceneId}" requires at least 1 row.`);
+      }
+      rows.forEach((rRaw: unknown, ri: number) => {
+        if (!rRaw || typeof rRaw !== 'object') {
+          issues.push(`TradeoffMatrix scene "${sceneId}" rows[${ri}] must be an object.`);
+          return;
+        }
+        const r = rRaw as Record<string, unknown>;
+        const cells = Array.isArray(r.cells) ? r.cells : [];
         if (cells.length !== headers.length) {
           issues.push(
-            `TradeoffMatrix scene "${sc.sceneId}" row "${String(r?.rowId)}" has ${cells.length} cells but optionHeaders has ${headers.length}.`
+            `TradeoffMatrix scene "${sceneId}" row "${String(r.rowId)}" has ${cells.length} cells but optionHeaders has ${headers.length}.`
           );
         }
       });
       if (!isNonEmptyString(sc.decisionRule)) {
-        issues.push(`TradeoffMatrix scene "${sc.sceneId}" requires decisionRule.`);
+        issues.push(`TradeoffMatrix scene "${sceneId}" requires decisionRule.`);
       }
     } else if (type === 'trace_log') {
       if (sc.provenance !== 'CAPTURED' && sc.provenance !== 'ILLUSTRATIVE') {
         issues.push(
-          `TraceLog scene "${sc.sceneId}" provenance must be "CAPTURED" or "ILLUSTRATIVE".`
+          `TraceLog scene "${sceneId}" provenance must be "CAPTURED" or "ILLUSTRATIVE".`
         );
       }
       const entries = Array.isArray(sc.entries) ? sc.entries : [];
       if (entries.length === 0) {
-        issues.push(`TraceLog scene "${sc.sceneId}" requires at least 1 entry.`);
+        issues.push(`TraceLog scene "${sceneId}" requires at least 1 entry.`);
       }
     }
 
-    sceneMap.set(sc.sceneId, scRaw as SceneDefinition);
+    if (issues.length === issueCountBeforeScene) {
+      let cleanScene: SceneDefinition;
+      if (type === 'arch_flow') {
+        const sTyped = scRaw as ArchFlowScene;
+        cleanScene = {
+          ...sTyped,
+          sceneId,
+          title: sTyped.title.trim(),
+          zones: sTyped.zones?.map((z) => ({ ...z, zoneId: z.zoneId.trim() })),
+          nodes: sTyped.nodes.map((n) => ({
+            ...n,
+            nodeId: n.nodeId.trim(),
+            zoneId: isNonEmptyString(n.zoneId) ? n.zoneId.trim() : undefined,
+          })),
+          edges: (Array.isArray(sTyped.edges) ? sTyped.edges : []).map((e, ei) => ({
+            ...e,
+            edgeId: isNonEmptyString(e.edgeId) ? e.edgeId.trim() : `edge-${ei + 1}`,
+            from: e.from.trim(),
+            to: e.to.trim(),
+          })),
+        };
+      } else if (type === 'code_morph') {
+        const sTyped = scRaw as CodeMorphScene;
+        cleanScene = {
+          ...sTyped,
+          sceneId,
+          filePath: sTyped.filePath.trim(),
+          language: sTyped.language.trim().toLowerCase() as SupportedCodeLanguage,
+          snapshots: sTyped.snapshots.map((sn) => ({
+            ...sn,
+            snapshotId: sn.snapshotId.trim(),
+          })),
+        };
+      } else if (type === 'source_spotlight') {
+        const sTyped = scRaw as SourceSpotlightScene;
+        cleanScene = {
+          ...sTyped,
+          sceneId,
+          sourceRefId: sTyped.sourceRefId.trim(),
+        };
+      } else {
+        cleanScene = { ...(scRaw as SceneDefinition), sceneId };
+      }
+      sceneMap.set(sceneId, cleanScene);
+      normalizedScenes.push(cleanScene);
+    }
   });
 
+  const chapterBeatCounts = new Map<string, number>();
+  let lastChapterOrder = -1;
+
   beats.forEach((bRaw: unknown, idx: number) => {
-    if (!bRaw || typeof bRaw !== 'object') {
+    if (!bRaw || typeof bRaw !== 'object' || Array.isArray(bRaw)) {
       issues.push(`beats[${idx}] must be an object.`);
       return;
     }
     const b = bRaw as Record<string, unknown>;
-    const beatId = isNonEmptyString(b.beatId) ? b.beatId : `beat-${idx + 1}`;
-    if (!isNonEmptyString(b.chapterId) || !chapterIds.has(b.chapterId)) {
+    const beatId = isNonEmptyString(b.beatId) ? b.beatId.trim() : `beat-${idx + 1}`;
+    const chId = isNonEmptyString(b.chapterId) ? b.chapterId.trim() : '';
+    if (!chId || !chapterIndexMap.has(chId)) {
       issues.push(`Beat "${beatId}" references unknown chapterId "${String(b.chapterId)}".`);
+    } else {
+      const chOrder = chapterIndexMap.get(chId)!;
+      if (chOrder < lastChapterOrder) {
+        issues.push(
+          `Beat "${beatId}" chapterId "${chId}" appears out of chapter order (beats must follow chapters[] monotonically).`
+        );
+      } else {
+        lastChapterOrder = chOrder;
+      }
+      chapterBeatCounts.set(chId, (chapterBeatCounts.get(chId) || 0) + 1);
     }
     if (b.speaker !== 'kai' && b.speaker !== 'mio') {
       issues.push(`Beat "${beatId}" speaker must be "kai" or "mio".`);
@@ -450,14 +573,15 @@ export function validateSceneScript(
     if (!isNonEmptyString(b.subtitleText)) {
       issues.push(`Beat "${beatId}" subtitleText is required.`);
     }
-    if (!isNonEmptyString(b.sceneId) || !sceneMap.has(b.sceneId)) {
-      issues.push(`Beat "${beatId}" references unknown sceneId "${String(b.sceneId)}".`);
+    const targetSceneId = isNonEmptyString(b.sceneId) ? b.sceneId.trim() : '';
+    if (!targetSceneId || !sceneMap.has(targetSceneId)) {
+      issues.push(`Beat "${beatId}" references unknown or invalid sceneId "${String(b.sceneId)}".`);
       return;
     }
 
-    const scene = sceneMap.get(b.sceneId)!;
+    const scene = sceneMap.get(targetSceneId)!;
     const vis = b.visual as Record<string, unknown> | undefined;
-    if (!vis || typeof vis !== 'object') {
+    if (!vis || typeof vis !== 'object' || Array.isArray(vis)) {
       issues.push(`Beat "${beatId}" visual object is required.`);
       return;
     }
@@ -469,7 +593,8 @@ export function validateSceneScript(
     }
 
     if (scene.type === 'code_morph') {
-      const okSnap = scene.snapshots.some((s) => s.snapshotId === vis.snapshotId);
+      const snapId = isNonEmptyString(vis.snapshotId) ? vis.snapshotId.trim() : '';
+      const okSnap = scene.snapshots.some((s) => s && s.snapshotId === snapId);
       if (!okSnap) {
         issues.push(
           `Beat "${beatId}" references unknown snapshotId "${String(vis.snapshotId)}" in scene "${scene.sceneId}".`
@@ -489,11 +614,17 @@ export function validateSceneScript(
     }
   });
 
+  chapterIndexMap.forEach((chIdx, chId) => {
+    if ((chapterBeatCounts.get(chId) || 0) === 0) {
+      issues.push(`chapters[${chIdx}] ("${chId}") has no beats assigned in beats[].`);
+    }
+  });
+
   if (issues.length > 0) {
     return { ok: false, issues };
   }
 
-  // Normalize defaults cleanly
+  // Normalize defaults cleanly across definitions AND references
   const normalizedMeta = meta!;
   const cleanTitle = String(normalizedMeta.title).trim();
   const prefixedTitle = cleanTitle.startsWith('[Deep Dive]')
@@ -519,7 +650,7 @@ export function validateSceneScript(
       height: 1080,
       theme: normalizedMeta.theme === 'paper_light' ? 'paper_light' : 'dark_chassis',
     },
-    sources: (sources as DeepDiveSourceRef[]).map((s, idx) => ({
+    sources: (sources as DeepDiveSourceRef[]).map((s) => ({
       refId: s.refId.trim(),
       title: s.title.trim(),
       url: s.url.trim(),
@@ -535,13 +666,24 @@ export function validateSceneScript(
         : String(idx + 1).padStart(2, '0'),
       title: c.title.trim(),
     })),
-    scenes: scenes as SceneDefinition[],
-    beats: (beats as DeepDiveBeat[]).map((b, idx) => ({
-      ...b,
-      beatId: isNonEmptyString(b.beatId) ? b.beatId.trim() : `beat-${String(idx + 1).padStart(2, '0')}`,
-      spokenText: b.spokenText.trim(),
-      subtitleText: b.subtitleText.trim(),
-    })),
+    scenes: normalizedScenes,
+    beats: (beats as DeepDiveBeat[]).map((b, idx) => {
+      const nextVis =
+        b.visual.sceneType === 'code_morph'
+          ? { ...b.visual, snapshotId: b.visual.snapshotId.trim() }
+          : b.visual;
+      return {
+        ...b,
+        beatId: isNonEmptyString(b.beatId)
+          ? b.beatId.trim()
+          : `beat-${String(idx + 1).padStart(2, '0')}`,
+        chapterId: b.chapterId.trim(),
+        sceneId: b.sceneId.trim(),
+        spokenText: b.spokenText.trim(),
+        subtitleText: b.subtitleText.trim(),
+        visual: nextVis,
+      };
+    }),
   };
 
   return { ok: true, data: normalized };
@@ -600,27 +742,69 @@ export function hydrateSceneScriptTiming(
     );
   }
 
+  // Pre-compute chapter-exact frame allocations from cumulative boundaries so per-beat rounding never drifts
+  const chapterIndicesMap = new Map<string, number[]>();
+  rawBeatEstimates.forEach((item, idx) => {
+    const list = chapterIndicesMap.get(item.beat.chapterId) || [];
+    list.push(idx);
+    chapterIndicesMap.set(item.beat.chapterId, list);
+  });
+
+  const beatDurationFrames = new Array<number>(rawBeatEstimates.length);
+  const beatEffectiveMs = new Array<{ speechMs: number; pauseMs: number }>(rawBeatEstimates.length);
+
+  chapterIndicesMap.forEach((indices, chId) => {
+    const measuredChSec = chapterDurationsSec?.[chId];
+    const chRawMs = chapterTotalRawMs.get(chId) || 1;
+    const hasMeasured = typeof measuredChSec === 'number' && measuredChSec > 0.5 && chRawMs > 0;
+    const targetChFrames = hasMeasured
+      ? Math.max(indices.length * 15, Math.round(measuredChSec * fps))
+      : 0;
+
+    let cumRawMs = 0;
+    let prevBoundaryFrame = 0;
+
+    indices.forEach((beatIdx, pos) => {
+      const item = rawBeatEstimates[beatIdx];
+      if (hasMeasured) {
+        const scale = (measuredChSec! * 1000) / chRawMs;
+        cumRawMs += item.totalMs;
+        const isLast = pos === indices.length - 1;
+        const remainingBeats = indices.length - 1 - pos;
+        const idealBoundary = isLast
+          ? targetChFrames
+          : Math.round((cumRawMs / chRawMs) * targetChFrames);
+        const clampedBoundary = Math.min(
+          targetChFrames - remainingBeats * 15,
+          Math.max(prevBoundaryFrame + 15, idealBoundary)
+        );
+        const frames = clampedBoundary - prevBoundaryFrame;
+        prevBoundaryFrame = clampedBoundary;
+        const totalMs = Math.round((frames / fps) * 1000);
+        const pauseMs = Math.min(Math.round(totalMs * 0.25), Math.round(item.pauseAfterMs * scale));
+        beatDurationFrames[beatIdx] = frames;
+        beatEffectiveMs[beatIdx] = {
+          speechMs: Math.max(250, totalMs - pauseMs),
+          pauseMs,
+        };
+      } else {
+        const frames = Math.max(15, Math.round((item.totalMs / 1000) * fps));
+        beatDurationFrames[beatIdx] = frames;
+        beatEffectiveMs[beatIdx] = {
+          speechMs: Math.max(400, item.totalMs - item.pauseAfterMs),
+          pauseMs: item.pauseAfterMs,
+        };
+      }
+    });
+  });
+
   let cursorFrame = 0;
-  const hydratedBeats: DeepDiveBeat[] = rawBeatEstimates.map((item) => {
-    const measuredChSec = chapterDurationsSec?.[item.beat.chapterId];
-    const chRawMs = chapterTotalRawMs.get(item.beat.chapterId) || item.totalMs;
-
-    let effectiveTotalMs = item.totalMs;
-    let effectivePauseMs = item.pauseAfterMs;
-    if (typeof measuredChSec === 'number' && measuredChSec > 0.5 && chRawMs > 0) {
-      const scale = (measuredChSec * 1000) / chRawMs;
-      effectiveTotalMs = Math.max(600, Math.round(item.totalMs * scale));
-      effectivePauseMs = Math.min(
-        Math.round(effectiveTotalMs * 0.25),
-        Math.round(item.pauseAfterMs * scale)
-      );
-    }
-
-    const speechDurationMs = Math.max(400, effectiveTotalMs - effectivePauseMs);
-    const durationInFrames = Math.max(15, Math.round((effectiveTotalMs / 1000) * fps));
+  const hydratedBeats: DeepDiveBeat[] = rawBeatEstimates.map((item, idx) => {
+    const durationInFrames = beatDurationFrames[idx];
+    const msInfo = beatEffectiveMs[idx];
     const timing: BeatTiming = {
-      speechDurationMs,
-      pauseAfterMs: effectivePauseMs,
+      speechDurationMs: msInfo.speechMs,
+      pauseAfterMs: msInfo.pauseMs,
       startFrame: cursorFrame,
       durationInFrames,
       endFrame: cursorFrame + durationInFrames,

@@ -1,5 +1,4 @@
 import { ArrayBufferTarget, Muxer } from 'mp4-muxer';
-import { mergeAudioBlobs } from '../shared/wav-utils';
 import type { PodcastEpisode } from '../shared/types';
 import { db } from '../storage/db';
 import {
@@ -215,24 +214,45 @@ function drawArchFlow(
   const boxH = 766;
   fillStrokeRoundRect(ctx, boxX, boxY, boxW, boxH, 4, pal.surface, pal.border, 1.5);
 
-  const zones =
-    scene.zones && scene.zones.length > 0
-      ? scene.zones
-      : [{ zoneId: '_default', label: '' }];
+  const hasExplicitZones = Boolean(scene.zones && scene.zones.length > 0);
+  const zones = hasExplicitZones
+    ? scene.zones!
+    : scene.nodes.length > 4
+      ? [
+          { zoneId: '_default_0', label: '' },
+          { zoneId: '_default_1', label: '' },
+        ]
+      : [{ zoneId: '_default_0', label: '' }];
   const zoneBuckets = new Map<string, ArchFlowScene['nodes']>();
   zones.forEach((z) => zoneBuckets.set(z.zoneId, []));
-  scene.nodes.forEach((n) => {
-    const key = n.zoneId && zoneBuckets.has(n.zoneId) ? n.zoneId : zones[0].zoneId;
-    zoneBuckets.get(key)!.push(n);
+  scene.nodes.forEach((n, idx) => {
+    if (hasExplicitZones) {
+      const key = n.zoneId && zoneBuckets.has(n.zoneId) ? n.zoneId : zones[0].zoneId;
+      zoneBuckets.get(key)!.push(n);
+    } else if (zones.length === 2) {
+      const half = Math.ceil(scene.nodes.length / 2);
+      const key = idx < half ? '_default_0' : '_default_1';
+      zoneBuckets.get(key)!.push(n);
+    } else {
+      zoneBuckets.get('_default_0')!.push(n);
+    }
   });
 
+  const maxBucketLen = Math.max(
+    1,
+    ...Array.from(zoneBuckets.values()).map((bucket) => bucket.length)
+  );
   const colW = boxW / zones.length;
   const nodeW = Math.min(316, colW - 72);
-  const nodeH = 112;
+  const availColH = boxH - 104;
+  const nodeH = Math.min(
+    112,
+    Math.max(58, Math.floor((availColH - Math.max(0, maxBucketLen - 1) * 14) / maxBucketLen))
+  );
   const nodePos = new Map<string, { cx: number; cy: number; x: number; y: number }>();
 
   zones.forEach((z, ci) => {
-    if (ci > 0) {
+    if (ci > 0 && hasExplicitZones) {
       const divX = Math.round(boxX + ci * colW);
       ctx.save();
       ctx.strokeStyle = pal.border;
@@ -252,9 +272,14 @@ function drawArchFlow(
 
     const group = zoneBuckets.get(z.zoneId) || [];
     const cx = boxX + ci * colW + colW / 2;
-    const spacingY = Math.min(208, (boxH - 120) / Math.max(1, group.length));
+    const minSpacing = nodeH + 14;
+    const spacingY =
+      group.length <= 1
+        ? 0
+        : Math.max(minSpacing, Math.min(208, (availColH - nodeH) / (group.length - 1)));
     const totalH = (group.length - 1) * spacingY;
-    const startY = boxY + boxH / 2 - totalH / 2 + 18;
+    const topBias = z.label ? 18 : 0;
+    const startY = boxY + boxH / 2 - totalH / 2 + topBias;
     group.forEach((n, ni) => {
       const cy = startY + ni * spacingY;
       nodePos.set(n.nodeId, { cx, cy, x: cx - nodeW / 2, y: cy - nodeH / 2 });
@@ -1159,7 +1184,8 @@ export function drawDeepDiveFrame(
 }
 
 export async function renderDeepDiveThumbnailPng(
-  script: SceneScript
+  script: SceneScript,
+  renderOptions?: { forceQuoteFallback?: boolean }
 ): Promise<{ blob: Blob; fileName: string }> {
   const hydrated = hydrateSceneScriptTiming(script);
   const preferredIdx = hydrated.script.beats.findIndex(
@@ -1181,6 +1207,7 @@ export async function renderDeepDiveThumbnailPng(
     width: 1280,
     height: 720,
     totalFrames: hydrated.totalFrames,
+    forceQuoteFallback: renderOptions?.forceQuoteFallback,
   });
 
   const blob = await new Promise<Blob>((resolve, reject) => {
@@ -1200,19 +1227,20 @@ export async function renderDeepDiveThumbnailPng(
 
 /**
  * Multi-scene animated H.264 + AAC MP4 encoder for Deep Dive Video episodes.
- * Uses chapterAudio blobs when synthesized; falls back to silent PCM track matching SceneScript timing
- * when running in Web Speech-only mode so MP4 export always succeeds.
+ * Decodes each chapter audio blob individually and places it at its exact hydrated chapter start frame
+ * so inter-chapter timestamps and partial-TTS fallback windows stay 100% aligned with video & YouTube chapters.
  */
 export async function renderDeepDiveToMp4(
   episode: PodcastEpisode,
   rawScript: SceneScript,
-  onProgress?: (msg: string) => void
+  onProgress?: (msg: string) => void,
+  renderOptions?: { forceQuoteFallback?: boolean }
 ): Promise<{ blob: Blob; fileName: string; durationSec: number }> {
   if (typeof VideoEncoder === 'undefined' || typeof AudioEncoder === 'undefined') {
     throw new Error('このブラウザ環境は WebCodecs (VideoEncoder/AudioEncoder) に未対応です。');
   }
 
-  onProgress?.('チャプター音声を確認・結合中...');
+  onProgress?.('チャプター音声を確認・タイムライン同期中...');
   const records = await db.chapterAudio
     .where('episodeId')
     .equals(episode.id)
@@ -1220,27 +1248,34 @@ export async function renderDeepDiveToMp4(
 
   let sampleRate = 24000;
   let numberOfChannels = 1;
-  let channelsData: Float32Array[] = [];
   const chapterDurationsSec: Record<string, number> = {};
+  const decodedChapters = new Map<number, AudioBuffer>();
 
   if (records.length > 0) {
-    records.forEach((rec) => {
-      const ch = rawScript.chapters[rec.chapterIndex];
-      if (ch && rec.durationSec > 0) {
-        chapterDurationsSec[ch.chapterId] = rec.durationSec;
-      }
-    });
-
-    const merged = await mergeAudioBlobs(
-      records.map((r) => ({ blob: r.blob, mimeType: r.mimeType }))
-    );
     const audioCtx = new AudioContext();
     try {
-      const audioBuffer = await audioCtx.decodeAudioData(await merged.blob.arrayBuffer());
-      sampleRate = audioBuffer.sampleRate;
-      numberOfChannels = Math.min(2, audioBuffer.numberOfChannels);
-      for (let ch = 0; ch < numberOfChannels; ch++) {
-        channelsData.push(new Float32Array(audioBuffer.getChannelData(ch)));
+      for (const rec of records) {
+        const ch = rawScript.chapters[rec.chapterIndex];
+        if (!ch || !rec.blob) continue;
+        try {
+          const copyBuf = (await rec.blob.arrayBuffer()).slice(0);
+          const audioBuffer = await audioCtx.decodeAudioData(copyBuf);
+          decodedChapters.set(rec.chapterIndex, audioBuffer);
+          sampleRate = audioBuffer.sampleRate;
+          numberOfChannels = Math.max(
+            numberOfChannels,
+            Math.min(2, audioBuffer.numberOfChannels)
+          );
+          if (audioBuffer.duration > 0) {
+            chapterDurationsSec[ch.chapterId] = audioBuffer.duration;
+          } else if (rec.durationSec > 0) {
+            chapterDurationsSec[ch.chapterId] = rec.durationSec;
+          }
+        } catch {
+          if (rec.durationSec > 0) {
+            chapterDurationsSec[ch.chapterId] = rec.durationSec;
+          }
+        }
       }
     } finally {
       await audioCtx.close().catch(() => {});
@@ -1252,13 +1287,34 @@ export async function renderDeepDiveToMp4(
     Object.keys(chapterDurationsSec).length > 0 ? chapterDurationsSec : undefined
   );
 
-  let durationSec = hydrated.totalDurationSec;
-  if (channelsData.length > 0 && channelsData[0].length > 0) {
-    durationSec = Math.max(1, channelsData[0].length / sampleRate);
-  } else {
-    // Web Speech mode without stored cloud audio: create silent PCM track matching SceneScript timing
-    const totalSamples = Math.max(sampleRate, Math.ceil(durationSec * sampleRate));
-    channelsData = [new Float32Array(totalSamples)];
+  const scriptFpsForTimeline = hydrated.script.episodeMeta.fps || 30;
+  const durationSec = Math.max(1, hydrated.totalFrames / scriptFpsForTimeline);
+  const totalTimelineSamples = Math.max(sampleRate, Math.ceil(durationSec * sampleRate));
+  const channelsData: Float32Array[] = Array.from(
+    { length: numberOfChannels },
+    () => new Float32Array(totalTimelineSamples)
+  );
+
+  if (decodedChapters.size > 0) {
+    hydrated.script.chapters.forEach((ch, chapterIdx) => {
+      const buf = decodedChapters.get(chapterIdx);
+      if (!buf) return;
+      const firstBeat = hydrated.script.beats.find((b) => b.chapterId === ch.chapterId);
+      const startFrame = firstBeat?.timing?.startFrame ?? 0;
+      const startSample = Math.max(
+        0,
+        Math.min(
+          totalTimelineSamples,
+          Math.round((startFrame / scriptFpsForTimeline) * sampleRate)
+        )
+      );
+      const copyLen = Math.max(0, Math.min(buf.length, totalTimelineSamples - startSample));
+      if (copyLen <= 0) return;
+      for (let c = 0; c < numberOfChannels; c++) {
+        const srcCh = buf.getChannelData(Math.min(c, buf.numberOfChannels - 1));
+        channelsData[c].set(srcCh.subarray(0, copyLen), startSample);
+      }
+    });
   }
 
   const width = 1280;
@@ -1339,6 +1395,7 @@ export async function renderDeepDiveToMp4(
       width,
       height,
       totalFrames: hydrated.totalFrames,
+      forceQuoteFallback: renderOptions?.forceQuoteFallback,
     });
 
     const vf = new VideoFrame(canvas, {
