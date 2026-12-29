@@ -300,7 +300,7 @@ async function buildOnce() {
     },
   });
 
-  // 2. Background Service Worker (single self-contained ES module file)
+  // 2. Background Service Worker (minified ES module + vendor chunk for fast MV3 module loading)
   await build({
     root: rootDir,
     configFile: false,
@@ -310,15 +310,25 @@ async function buildOnce() {
       outDir,
       emptyOutDir: false,
       sourcemap: false,
+      minify: 'esbuild',
       target: 'es2022',
-      lib: {
-        entry: path.resolve(rootDir, 'src/entrypoints/background/index.ts'),
-        formats: ['es'],
-        fileName: () => 'background.js',
-      },
       rollupOptions: {
+        input: {
+          background: path.resolve(rootDir, 'src/entrypoints/background/index.ts'),
+        },
         output: {
-          inlineDynamicImports: true,
+          format: 'es',
+          entryFileNames: 'background.js',
+          chunkFileNames: 'assets/[name].js',
+          manualChunks(id) {
+            if (id.includes('node_modules')) {
+              return 'bg-vendor';
+            }
+            if (id.includes('web-llm-bridge') || id.includes('auto-publish') || id.includes('deep-dive')) {
+              return 'bg-bridge';
+            }
+            return undefined;
+          },
         },
       },
     },
