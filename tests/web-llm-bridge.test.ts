@@ -530,4 +530,36 @@ describe('Web session DOM submit & state reader (Gemini / ChatGPT)', () => {
     expect(state.responseText).toContain('Technical Dossier: Local LLM');
     expect(state.responseText).toContain('<<<END_TECHNICAL_DOSSIER>>>');
   });
+
+  it('prefers pure <pre><code> SceneScript JSON over prose-wrapped model-response when SCENESCRIPT_SENTINEL sits outside <pre>', () => {
+    const cleanScriptJson = JSON.stringify({
+      schemaVersion: '1.0',
+      scenes: [{ sceneId: 'sc-1', type: 'arch_flow' }],
+      beats: [{ beatId: 'b-1', chapterId: 'ch-1' }],
+    });
+    document.body.innerHTML = `
+      <main>
+        <model-response>
+          <message-content class="model-response-text">
+            <div class="markdown">
+              <p>以下がリクエストされた {"format":"v1"} の SceneScript JSON です：</p>
+              <code-block>
+                <div class="code-block-header">JSON</div>
+                <pre><code>${cleanScriptJson}</code></pre>
+              </code-block>
+              <p>&lt;&lt;&lt;END_SCENESCRIPT_JSON&gt;&gt;&gt;</p>
+            </div>
+          </message-content>
+        </model-response>
+      </main>
+    `;
+
+    const state = runDomReadWebSessionState('gemini', 0, '', '<<<END_SCENESCRIPT_JSON>>>');
+    expect(state.ok).toBe(true);
+    expect(state.hasCompleteJson).toBe(true);
+    expect(state.hasScriptKeys).toBe(true);
+    expect(state.responseText.startsWith('{')).toBe(true);
+    expect(state.responseText).not.toContain('以下がリクエストされた');
+    expect(state.responseText).toContain('<<<END_SCENESCRIPT_JSON>>>');
+  });
 });

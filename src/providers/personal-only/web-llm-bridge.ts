@@ -936,25 +936,27 @@ export function runDomReadWebSessionState(
               'podcast',
               'script',
               'episode',
+              'sceneScript',
+              'scene_script',
               'data',
               'result',
               'output',
               'response',
             ];
-            const hasWrappedChapters = wrapperKeys.some((k) => {
+            const hasWrappedScript = wrapperKeys.some((k) => {
               const inner = obj[k];
-              return Boolean(
-                inner &&
-                  typeof inner === 'object' &&
-                  !Array.isArray(inner) &&
-                  Array.isArray((inner as Record<string, unknown>).chapters)
+              if (!inner || typeof inner !== 'object' || Array.isArray(inner)) return false;
+              const rec = inner as Record<string, unknown>;
+              return (
+                Array.isArray(rec.chapters) ||
+                (Array.isArray(rec.scenes) && Array.isArray(rec.beats))
               );
             });
             const hasScriptKeys =
               Array.isArray(obj.chapters) ||
               Array.isArray(obj.turns) ||
               (Array.isArray(obj.scenes) && Array.isArray(obj.beats)) ||
-              hasWrappedChapters;
+              hasWrappedScript;
             return { complete: true, hasScriptKeys };
           }
         } catch {
@@ -963,18 +965,23 @@ export function runDomReadWebSessionState(
         return null;
       };
 
-      // 1. Check markdown ```json ... ``` blocks first
+      let fallbackComplete: { complete: boolean; hasScriptKeys: boolean } | null = null;
+
+      // 1. Check markdown ```json ... ``` blocks first (keep scanning until hasScriptKeys === true)
       const fenceRegex = /```(?:json)?\s*([\s\S]*?)```/gi;
       let fenceMatch: RegExpExecArray | null;
       while ((fenceMatch = fenceRegex.exec(raw)) !== null) {
         const res = tryParseObject(fenceMatch[1].trim());
-        if (res) return res;
+        if (res) {
+          if (res.hasScriptKeys) return res;
+          if (!fallbackComplete) fallbackComplete = res;
+        }
       }
 
-      // 2. Scan for balanced top-level JSON objects (don't stop at a non-JSON '{' in leading prose)
+      // 2. Scan for balanced top-level JSON objects (do not early-exit on a small leading `{...}` without script keys)
       let searchFrom = 0;
       let attempts = 0;
-      while (attempts < 8) {
+      while (attempts < 24) {
         const startBrace = raw.indexOf('{', searchFrom);
         if (startBrace < 0) break;
         attempts++;
@@ -1011,14 +1018,17 @@ export function runDomReadWebSessionState(
         if (matchedEnd > startBrace) {
           const slice = raw.slice(startBrace, matchedEnd + 1);
           const res = tryParseObject(slice);
-          if (res) return res;
+          if (res) {
+            if (res.hasScriptKeys) return res;
+            if (!fallbackComplete) fallbackComplete = res;
+          }
           searchFrom = matchedEnd + 1;
         } else {
           break;
         }
       }
 
-      return { complete: false, hasScriptKeys: false };
+      return fallbackComplete || { complete: false, hasScriptKeys: false };
     };
 
     const skipInsideSelector = [
@@ -1088,11 +1098,20 @@ export function runDomReadWebSessionState(
       latestResponseContainer = nodes[nodes.length - 1] || null;
       for (let i = nodes.length - 1; i >= 0; i--) {
         const node = nodes[i];
+        const turnText = (node.textContent || '').trim();
+        const turnHasSentinel = Boolean(requiredSentinel && turnText.includes(requiredSentinel));
         const codeBlocks = Array.from(node.querySelectorAll('pre code'));
         for (let j = codeBlocks.length - 1; j >= 0; j--) {
-          pushCandidate(codeBlocks[j].textContent || '');
+          const codeTxt = (codeBlocks[j].textContent || '').trim();
+          if (turnHasSentinel && codeTxt && !codeTxt.includes(requiredSentinel)) {
+            const cInfo = analyzeJson(codeTxt);
+            if (cInfo.complete && cInfo.hasScriptKeys) {
+              pushCandidate(`${codeTxt}\n${requiredSentinel}`);
+            }
+          }
+          pushCandidate(codeTxt);
         }
-        pushCandidate(node.textContent || '');
+        pushCandidate(turnText);
       }
     } else {
       const modelResponses = Array.from(chatRoot.querySelectorAll('model-response')).filter(
@@ -1107,10 +1126,21 @@ export function runDomReadWebSessionState(
 
       for (let i = modelResponses.length - 1; i >= 0; i--) {
         const mr = modelResponses[i];
+        const mrClean = extractCleanText(mr);
+        const mrHasSentinel = Boolean(requiredSentinel && mrClean.includes(requiredSentinel));
         const codeBlocks = Array.from(mr.querySelectorAll('pre code, code-block code'));
         for (let j = codeBlocks.length - 1; j >= 0; j--) {
           if (codeBlocks[j].closest(skipInsideSelector)) continue;
-          pushCandidate(codeBlocks[j].textContent || '');
+          const codeTxt = (codeBlocks[j].textContent || '').trim();
+          // If Gemini placed SCENESCRIPT_SENTINEL right after </pre></code>, attach sentinel to pure script JSON code block
+          // so clean <pre><code> JSON wins over prose-contaminated <model-response>.textContent (without hijacking Stage 1 Markdown!)
+          if (mrHasSentinel && codeTxt && !codeTxt.includes(requiredSentinel)) {
+            const cInfo = analyzeJson(codeTxt);
+            if (cInfo.complete && cInfo.hasScriptKeys) {
+              pushCandidate(`${codeTxt}\n${requiredSentinel}`);
+            }
+          }
+          pushCandidate(codeTxt);
         }
         const msgContents = Array.from(
           mr.querySelectorAll('message-content, .model-response-text, .markdown')
@@ -1119,7 +1149,7 @@ export function runDomReadWebSessionState(
           if (msgContents[j].closest(skipInsideSelector)) continue;
           pushCandidate(extractCleanText(msgContents[j]));
         }
-        pushCandidate(extractCleanText(mr));
+        pushCandidate(mrClean);
       }
 
       if (modelResponses.length === 0) {
@@ -1148,7 +1178,8 @@ export function runDomReadWebSessionState(
     });
 
     // Pick best candidate:
-    // 0) When requiredSentinel is specified (e.g. Stage 1 Markdown Dossier), prefer full text containing sentinel over inner JSON code blocks
+    // 0a) Pure JSON code block with script keys + requiredSentinel (Stage 2 clean <pre><code> JSON)
+    // 0b) Full text containing requiredSentinel (Stage 1 Markdown Dossier)
     // 1) Complete parseable JSON with podcast/SceneScript keys
     // 2) Complete parseable JSON object
     // 3) Streaming JSON fragment or longest prose when sentinel requested
@@ -1159,10 +1190,15 @@ export function runDomReadWebSessionState(
     let bestScore = -1;
 
     for (const txt of filteredCandidates) {
-      const info = analyzeJson(txt);
+      const strippedForJsonCheck = requiredSentinel
+        ? txt.split(requiredSentinel).join('').trim()
+        : txt.trim();
+      const info = analyzeJson(strippedForJsonCheck);
       let score = 1;
       if (requiredSentinel && txt.includes(requiredSentinel)) {
-        score = 500 + Math.min(txt.length, 500000) / 1000000;
+        const isPureScriptJson =
+          info.complete && info.hasScriptKeys && strippedForJsonCheck.startsWith('{');
+        score = (isPureScriptJson ? 550 : 500) + Math.min(txt.length, 500000) / 1000000;
       } else if (requiredSentinel && !info.hasScriptKeys) {
         // While streaming a Markdown dossier before the sentinel arrives, prefer longer full-message text over tiny embedded JSON snippets
         score = 150 + Math.min(txt.length, 500000) / 1000000;

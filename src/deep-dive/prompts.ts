@@ -1,10 +1,12 @@
-import { repairJsonObjectText } from '../providers/json-repair';
+import { parseJsonObjectWithRepair, repairJsonObjectText } from '../providers/json-repair';
 import type { FeedItem } from '../shared/types';
 import {
   MAX_CODE_LINE_CHARS,
   MAX_CODE_LINES,
+  normalizeLlmSceneScriptPayload,
   validateSceneScript,
   type SceneScript,
+  type SceneScriptFallbackMeta,
 } from './scene-script';
 
 export const DOSSIER_SENTINEL = '<<<END_TECHNICAL_DOSSIER>>>';
@@ -98,6 +100,19 @@ export interface Stage2SceneScriptPromptInput {
 export function buildStage2SceneScriptPrompt(input: Stage2SceneScriptPromptInput): string {
   const hostA = input.hostAName || 'カイ';
   const hostB = input.hostBName || 'ミオ';
+  const kw = input.keyword.trim();
+  const focus = (input.focusAngle || '内部構造・コード実装・運用トレードオフの深堀り').trim();
+  const prefilledMeta = JSON.stringify({
+    episodeId: input.episodeId,
+    keyword: kw,
+    focusAngle: focus,
+    title: `[Deep Dive] ${kw} — 内部設計と運用トレードオフ`,
+    recordedAt: input.recordedAtIso,
+    fps: 30,
+    width: 1920,
+    height: 1080,
+    theme: 'dark_chassis',
+  });
 
   return [
     'あなたはエンジニア向け技術解説番組「agentCast Deep Dive」のテクニカルディレクター兼スクリプトライターです。',
@@ -106,12 +121,8 @@ export function buildStage2SceneScriptPrompt(input: Stage2SceneScriptPromptInput
     '【入力 Technical Dossier】',
     input.dossierMarkdown.trim(),
     '',
-    '【エピソードメタ情報】',
-    `- episodeId: "${input.episodeId}"`,
-    `- keyword: "${input.keyword.trim()}"`,
-    `- focusAngle: "${(input.focusAngle || '内部構造・コード実装・運用トレードオフの深堀り').trim()}"`,
-    `- recordedAt: "${input.recordedAtIso}"`,
-    '- theme: "dark_chassis"',
+    '【必須トップレベル episodeMeta オブジェクト（title のみ内容に合わせて具体化し、全キーを必ず episodeMeta 内に保持すること）】',
+    `"episodeMeta": ${prefilledMeta}`,
     '',
     '【話者ペルソナと掛け合い規約】',
     `- "kai"（${hostA} / ARCHITECT）: 内部アーキテクチャ・仕様の意図・コード差分の勘所を論理的に解説する設計・実装担当。`,
@@ -126,17 +137,18 @@ export function buildStage2SceneScriptPrompt(input: Stage2SceneScriptPromptInput
     '- subtitleText（1発話 36〜84文字）: spokenTextの丸写しではなく、1.5〜2倍速視聴時に一目で結論とキーワードが掴める高密度な要約字幕。',
     '',
     '【5大シーンコンポーネント演出ルール】',
-    '1. chapters は 4〜5個（01: 従来の課題 → 02: 内部メカニズムと一次仕様 → 03: コード実装とBefore/After変形 → 04: 運用上の罠とトレードオフ判断）、beats は合計 12〜20 Beats で構成すること。',
-    '2. scenes[] には arch_flow, source_spotlight, trace_log, code_morph, tradeoff_matrix の5種類すべてを最低1つずつ定義し、beats[] からは sceneId と visual の状態のみを参照すること。',
-    `3. code_morph の各 snapshots[].code は必ず ${MAX_CODE_LINES}行以内・1行${MAX_CODE_LINE_CHARS}文字以内に収め、focusLineRanges は [[開始行, 終了行]]（1始まり）で指定すること。`,
-    '4. source_spotlight には sourceRefId（sources[].refId と一致）, sectionHeading, verbatimQuote, highlights（2〜3行の要点配列）, regions（xPct/yPct/wPct/hPct）を含めること。',
-    '5. tradeoff_matrix の各 rows[].cells の要素数は optionHeaders の要素数（2〜4列）と完全一致させ、visibleRowIds で段階的に行を開示し、最終Beatで showDecisionRule: true にすること。',
-    '6. trace_log の provenance は "CAPTURED" または "ILLUSTRATIVE" とし、layout は "protocol_exchange" または "terminal_stream" とすること。',
+    '1. トップレベルは必ず { "schemaVersion": "1.0", "episodeMeta": {...}, "sources": [...], "chapters": [...], "scenes": [...], "beats": [...] } とし、"sceneScript" 等のラッパーオブジェクトで囲まないこと。文字列値の中に ```（三連バッククォート）を含めないこと。',
+    '2. chapters は 4〜5個（01: 従来の課題 → 02: 内部メカニズムと一次仕様 → 03: コード実装とBefore/After変形 → 04: 運用上の罠とトレードオフ判断）、beats は合計 12〜20 Beats で chapters の順番通りに構成すること。',
+    '3. scenes[] には arch_flow, source_spotlight, trace_log, code_morph, tradeoff_matrix の5種類すべてを最低1つずつ定義し、beats[] からは sceneId と visual の状態のみを参照すること。',
+    `4. code_morph の各 snapshots[].code は必ず ${MAX_CODE_LINES}行以内・1行${MAX_CODE_LINE_CHARS}文字以内に収め、tabLabel を付与し、focusLineRanges は [[開始行, 終了行]]（1始まり）で指定すること。`,
+    '5. source_spotlight には sourceRefId（sources[].refId と一致）, sectionHeading, verbatimQuote, highlights（2〜3行の要点配列）, regions（xPct/yPct/wPct/hPct）を含めること。',
+    '6. tradeoff_matrix の各 rows[].cells の要素数は optionHeaders の要素数（2〜4列）と完全一致させ、visibleRowIds で段階的に行を開示し、最終Beatで showDecisionRule: true にすること。',
+    '7. trace_log の provenance は "CAPTURED" または "ILLUSTRATIVE" とし、layout は "protocol_exchange" または "terminal_stream" とすること。',
     '',
-    '【JSONスキーマ構造（全キー名を厳守）】',
+    '【JSONスキーマ構造（全キー名・camelCaseを厳守）】',
     '{',
     '  "schemaVersion": "1.0",',
-    '  "episodeMeta": { "episodeId": "...", "keyword": "...", "focusAngle": "...", "title": "[Deep Dive] ...", "recordedAt": "...", "fps": 30, "width": 1920, "height": 1080, "theme": "dark_chassis" },',
+    `  "episodeMeta": ${prefilledMeta},`,
     '  "sources": [{ "refId": "src-1", "title": "...", "url": "https://...", "kind": "official_docs | rfc_spec | github_repo | github_pr_issue | benchmark_article", "accessedDate": "YYYY-MM-DD" }],',
     '  "chapters": [{ "chapterId": "ch-01", "indexLabel": "01", "title": "..." }],',
     '  "scenes": [',
@@ -159,19 +171,41 @@ export function buildStage2SceneScriptPrompt(input: Stage2SceneScriptPromptInput
   ].join('\n');
 }
 
-export function buildStage2RepairPrompt(previousJsonText: string, issues: string[]): string {
+export function buildStage2RepairPrompt(
+  previousJsonText: string,
+  issues: string[],
+  fallbackMeta?: SceneScriptFallbackMeta
+): string {
+  const metaHint = fallbackMeta?.keyword
+    ? `必須 episodeMeta 既定値: ${JSON.stringify({
+        episodeId: fallbackMeta.episodeId || 'dd-repair',
+        keyword: fallbackMeta.keyword,
+        focusAngle: fallbackMeta.focusAngle || '内部構造・コード実装・運用トレードオフの深堀り',
+        title: fallbackMeta.title || `[Deep Dive] ${fallbackMeta.keyword}`,
+        recordedAt: fallbackMeta.recordedAt || new Date().toISOString(),
+        fps: 30,
+        width: 1920,
+        height: 1080,
+        theme: fallbackMeta.theme || 'dark_chassis',
+      })}`
+    : 'トップレベルには schemaVersion ("1.0"), episodeMeta ({ keyword, title, ... }), sources, chapters, scenes, beats の6キーすべてを必ず含めてください。';
+
   return [
-    '直前に出力された SceneScript JSON に以下のスキーマ検証エラーが検出されました。',
+    '以下の SceneScript（schemaVersion: "1.0"）JSON にスキーマ検証エラーが検出されました。',
     '',
     '【検出されたエラー一覧】',
     ...issues.map((iss, idx) => `${idx + 1}. ${iss}`),
     '',
+    '【必須トップレベル構造】',
+    metaHint,
+    '',
     '【修正対象のJSON】',
-    previousJsonText.slice(0, 28000),
+    previousJsonText.slice(0, 90000),
     '',
     '【修正ルール】',
-    `1. 指摘されたエラー箇所（コードの${MAX_CODE_LINES}行・${MAX_CODE_LINE_CHARS}文字超過の短縮、存在しないID参照の修正、比較テーブル列数の不一致など）のみを正確に修正し、他の技術内容は維持してください。`,
-    `2. 修正済みの完全な SceneScript JSON のみを出力し、最終行に ${SCENESCRIPT_SENTINEL} とだけ出力してください。`,
+    `1. 指摘されたエラー箇所（コードの${MAX_CODE_LINES}行・${MAX_CODE_LINE_CHARS}文字超過の短縮、存在しないID参照の修正、比較テーブル列数の不一致、不足フィールドの補完など）を正確に修正し、他の技術内容は維持してください。`,
+    '2. 部分的な差分パッチや「...」による省略は絶対に行わず、schemaVersion, episodeMeta, sources, chapters, scenes, beats をすべて含む完全な単一JSONオブジェクト（ラッパーキーなし）を出力してください。',
+    `3. 解説文は一切書かず、修正済みの完全な SceneScript JSON のみを出力し、最終行に ${SCENESCRIPT_SENTINEL} とだけ出力してください。`,
   ].join('\n');
 }
 
@@ -180,32 +214,180 @@ export function extractStage1Dossier(rawText: string): string {
   if (!cleaned) {
     throw new Error('Stage 1 技術調査 Dossier の応答が空でした。');
   }
-  const idx = cleaned.indexOf(DOSSIER_SENTINEL);
-  const body = (idx >= 0 ? cleaned.slice(0, idx) : cleaned).trim();
+  const lastIdx = cleaned.lastIndexOf(DOSSIER_SENTINEL);
+  let body = (lastIdx >= 0 ? cleaned.slice(0, lastIdx) : cleaned).trim();
+  if (body.length < 120 && lastIdx >= 0) {
+    body = cleaned.split(DOSSIER_SENTINEL).join('').trim();
+  } else if (body.includes(DOSSIER_SENTINEL)) {
+    body = body.split(DOSSIER_SENTINEL).join('').trim();
+  }
   if (body.length < 120) {
     throw new Error('Stage 1 技術調査 Dossier の内容が短すぎます。');
   }
   return body;
 }
 
-export function extractRawJsonCandidate(rawText: string): string {
-  const withoutSentinel = (rawText || '').replace(SCENESCRIPT_SENTINEL, '').trim();
-  const fenceMatch = withoutSentinel.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  if (fenceMatch?.[1]) {
-    return fenceMatch[1].trim();
+function scoreSceneScriptCandidateObject(obj: Record<string, unknown>): number {
+  let target = obj;
+  for (const k of ['sceneScript', 'scene_script', 'script', 'data', 'result', 'output', 'response']) {
+    const inner = target[k];
+    if (inner && typeof inner === 'object' && !Array.isArray(inner)) {
+      const rec = inner as Record<string, unknown>;
+      if (Array.isArray(rec.scenes) || Array.isArray(rec.beats)) {
+        target = rec;
+        break;
+      }
+    }
   }
+  let score = 0;
+  if (Array.isArray(target.scenes) && target.scenes.length > 0) score += 40;
+  if (Array.isArray(target.beats) && target.beats.length > 0) score += 40;
+  if (Array.isArray(target.chapters) && target.chapters.length > 0) score += 10;
+  if (Array.isArray(target.sources) && target.sources.length > 0) score += 5;
+  if (
+    (target.episodeMeta && typeof target.episodeMeta === 'object') ||
+    (target.episode_meta && typeof target.episode_meta === 'object')
+  ) {
+    score += 10;
+  }
+  if (target.schemaVersion === '1.0') score += 5;
+  return score;
+}
+
+export function extractRawJsonCandidate(rawText: string): string {
+  const withoutSentinel = (rawText || '')
+    .split(SCENESCRIPT_SENTINEL)
+    .join('')
+    .split(DOSSIER_SENTINEL)
+    .join('')
+    .trim();
+  if (!withoutSentinel) return '';
+
+  const candidates: string[] = [];
+  const seen = new Set<string>();
+  const push = (s: string) => {
+    const t = s.trim();
+    if (!t || !t.includes('{') || seen.has(t)) return;
+    seen.add(t);
+    candidates.push(t);
+  };
+
+  // 1. Line-anchored and non-greedy fenced blocks sorted longest-first
+  const fencedBlocks: string[] = [];
+  const lineFenceRe = /```(?:json)?[ \t]*\r?\n([\s\S]*?)(?:\r?\n[ \t]*```(?=[ \t]*(?:\r?\n|$))|$)/gi;
+  let m: RegExpExecArray | null;
+  while ((m = lineFenceRe.exec(withoutSentinel)) !== null) {
+    if (m[1]?.includes('{')) fencedBlocks.push(m[1].trim());
+  }
+  const inlineFenceRe = /```(?:json)?\s*([\s\S]*?)```/gi;
+  while ((m = inlineFenceRe.exec(withoutSentinel)) !== null) {
+    if (m[1]?.includes('{')) fencedBlocks.push(m[1].trim());
+  }
+  fencedBlocks.sort((a, b) => b.length - a.length);
+  fencedBlocks.forEach(push);
+
+  // 2. Balanced top-level JSON objects across the entire response (skips leading prose `{...}`)
+  let searchFrom = 0;
+  let scanned = 0;
+  while (scanned < 24) {
+    const start = withoutSentinel.indexOf('{', searchFrom);
+    if (start < 0) break;
+    scanned++;
+    let depth = 0;
+    let inStr = false;
+    let esc = false;
+    let end = -1;
+    for (let i = start; i < withoutSentinel.length; i++) {
+      const ch = withoutSentinel[i];
+      if (inStr) {
+        if (esc) esc = false;
+        else if (ch === '\\') esc = true;
+        else if (ch === '"') inStr = false;
+        continue;
+      }
+      if (ch === '"') inStr = true;
+      else if (ch === '{') depth++;
+      else if (ch === '}') {
+        depth--;
+        if (depth === 0) {
+          end = i;
+          break;
+        }
+      }
+    }
+    if (end > start) {
+      push(withoutSentinel.slice(start, end + 1));
+      searchFrom = end + 1;
+    } else {
+      push(withoutSentinel.slice(start));
+      break;
+    }
+  }
+
+  // 3. Outer first..last brace fallback
   const firstBrace = withoutSentinel.indexOf('{');
   const lastBrace = withoutSentinel.lastIndexOf('}');
   if (firstBrace >= 0 && lastBrace > firstBrace) {
-    return withoutSentinel.slice(firstBrace, lastBrace + 1);
+    push(withoutSentinel.slice(firstBrace, lastBrace + 1));
   }
-  return withoutSentinel;
+
+  let bestCandidate = candidates[0] || withoutSentinel;
+  let bestScore = -1;
+  for (const cand of candidates) {
+    try {
+      const parsed = JSON.parse(cand);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const sc = scoreSceneScriptCandidateObject(parsed as Record<string, unknown>);
+        if (sc > bestScore) {
+          bestScore = sc;
+          bestCandidate = cand;
+          if (sc >= 80) break;
+        }
+      }
+    } catch {
+      try {
+        const repaired = JSON.parse(repairJsonObjectText(cand));
+        if (repaired && typeof repaired === 'object' && !Array.isArray(repaired)) {
+          const sc = scoreSceneScriptCandidateObject(repaired as Record<string, unknown>);
+          if (sc > bestScore) {
+            bestScore = sc;
+            bestCandidate = cand;
+          }
+        }
+      } catch {
+        // Ignore unparseable fragment
+      }
+    }
+  }
+
+  return bestCandidate;
 }
 
+export interface ParseSceneScriptOptions {
+  fallbackMeta?: SceneScriptFallbackMeta;
+  previousPartial?: Record<string, unknown>;
+}
+
+export type ParseSceneScriptResult =
+  | { ok: true; script: SceneScript }
+  | {
+      ok: false;
+      rawJsonText: string;
+      issues: string[];
+      partialObj?: Record<string, unknown>;
+    };
+
 export function parseAndValidateSceneScriptResponse(
-  rawText: string
-): { ok: true; script: SceneScript } | { ok: false; rawJsonText: string; issues: string[] } {
-  const candidate = extractRawJsonCandidate(rawText);
+  rawText: string,
+  options?: ParseSceneScriptOptions
+): ParseSceneScriptResult {
+  const cleanedText = (rawText || '')
+    .split(SCENESCRIPT_SENTINEL)
+    .join('')
+    .split(DOSSIER_SENTINEL)
+    .join('')
+    .trim();
+  const candidate = extractRawJsonCandidate(cleanedText);
   if (!candidate || !candidate.includes('{')) {
     return {
       ok: false,
@@ -214,28 +396,39 @@ export function parseAndValidateSceneScriptResponse(
     };
   }
 
-  let parsed: unknown;
+  let parsed: unknown = null;
   try {
     parsed = JSON.parse(candidate);
   } catch {
     try {
-      const repaired = repairJsonObjectText(candidate);
-      parsed = JSON.parse(repaired);
-    } catch (err) {
-      return {
-        ok: false,
-        rawJsonText: candidate,
-        issues: [`JSON構文エラー: ${err instanceof Error ? err.message : String(err)}`],
-      };
+      parsed = JSON.parse(repairJsonObjectText(candidate));
+    } catch {
+      try {
+        parsed = parseJsonObjectWithRepair(cleanedText, {
+          preferKeys: ['scenes', 'beats', 'episodeMeta', 'episode_meta', 'sceneScript', 'scene_script'],
+        }).value;
+      } catch (err) {
+        return {
+          ok: false,
+          rawJsonText: candidate,
+          issues: [`JSON構文エラー: ${err instanceof Error ? err.message : String(err)}`],
+        };
+      }
     }
   }
 
-  const validated = validateSceneScript(parsed);
+  const normalized = normalizeLlmSceneScriptPayload(parsed, options);
+  const validated = validateSceneScript(normalized);
   if (!validated.ok) {
+    const partialRecord =
+      normalized && typeof normalized === 'object' && !Array.isArray(normalized)
+        ? (normalized as Record<string, unknown>)
+        : undefined;
     return {
       ok: false,
-      rawJsonText: candidate,
+      rawJsonText: partialRecord ? JSON.stringify(partialRecord, null, 2) : candidate,
       issues: validated.issues,
+      partialObj: partialRecord,
     };
   }
 

@@ -257,6 +257,941 @@ function isNonEmptyString(val: unknown): val is string {
 /**
  * Pure TypeScript strict schema & cross-reference validator matching SceneScript v1.0.
  */
+export interface SceneScriptFallbackMeta {
+  episodeId?: string;
+  keyword?: string;
+  focusAngle?: string;
+  title?: string;
+  recordedAt?: string;
+  theme?: DeepDiveThemeMode;
+  fallbackUrls?: Array<{ title?: string; url: string }>;
+}
+
+const WRAPPER_KEYS = [
+  'sceneScript',
+  'scene_script',
+  'scenescript',
+  'script',
+  'episode',
+  'data',
+  'result',
+  'output',
+  'response',
+] as const;
+
+function isPlainRecord(val: unknown): val is Record<string, unknown> {
+  return Boolean(val && typeof val === 'object' && !Array.isArray(val));
+}
+
+function unwrapSceneScriptRoot(raw: unknown): Record<string, unknown> | null {
+  if (!isPlainRecord(raw)) return null;
+  let obj: Record<string, unknown> = { ...raw };
+  for (let depth = 0; depth < 3; depth++) {
+    const hasCoreArrays = Array.isArray(obj.scenes) && Array.isArray(obj.beats);
+    if (hasCoreArrays) break;
+    let unwrapped = false;
+    for (const key of WRAPPER_KEYS) {
+      const child = obj[key];
+      if (
+        isPlainRecord(child) &&
+        (Array.isArray(child.scenes) ||
+          Array.isArray(child.beats) ||
+          Array.isArray(child.chapters) ||
+          isPlainRecord(child.episodeMeta) ||
+          isPlainRecord(child.episode_meta))
+      ) {
+        const rest = { ...obj };
+        delete rest[key];
+        obj = { ...rest, ...child };
+        unwrapped = true;
+        break;
+      }
+    }
+    if (!unwrapped) break;
+  }
+  return obj;
+}
+
+function pickStr(...vals: unknown[]): string {
+  for (const v of vals) {
+    if (typeof v === 'string' && v.trim().length > 0) return v.trim();
+  }
+  return '';
+}
+
+function cleanHttpUrl(rawUrl: unknown): string {
+  if (typeof rawUrl !== 'string') return '';
+  let u = rawUrl.trim();
+  const mdLink = /\[[^\]]*\]\((https?:\/\/[^)\s]+)\)/i.exec(u);
+  if (mdLink?.[1]) u = mdLink[1].trim();
+  u = u.replace(/^<+|>+$/g, '').trim();
+  return /^https?:\/\//i.test(u) ? u : '';
+}
+
+function normalizeSceneType(rawType: unknown): ScenePrimitiveType | null {
+  if (typeof rawType !== 'string') return null;
+  const norm = rawType
+    .trim()
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .toLowerCase()
+    .replace(/[\s-]+/g, '_');
+  if (norm === 'arch_flow' || norm === 'archflow' || norm === 'architecture_flow') return 'arch_flow';
+  if (norm === 'code_morph' || norm === 'codemorph' || norm === 'code_diff') return 'code_morph';
+  if (norm === 'source_spotlight' || norm === 'sourcespotlight' || norm === 'spotlight') {
+    return 'source_spotlight';
+  }
+  if (norm === 'tradeoff_matrix' || norm === 'tradeoffmatrix' || norm === 'matrix') {
+    return 'tradeoff_matrix';
+  }
+  if (norm === 'trace_log' || norm === 'tracelog' || norm === 'wire_trace') return 'trace_log';
+  return null;
+}
+
+function normalizeCodeBlock(code: string): string {
+  const expanded = code.replace(/\r\n/g, '\n').replace(/\r/g, '\n').replace(/\t/g, '  ');
+  let lines = expanded.split('\n');
+  if (lines.length > MAX_CODE_LINES) {
+    // Drop leading/trailing blank lines and collapse consecutive blank lines first
+    while (lines.length > MAX_CODE_LINES && lines[0]?.trim() === '') lines.shift();
+    while (lines.length > MAX_CODE_LINES && lines[lines.length - 1]?.trim() === '') lines.pop();
+    if (lines.length > MAX_CODE_LINES) {
+      const collapsed: string[] = [];
+      for (const ln of lines) {
+        if (ln.trim() === '' && collapsed[collapsed.length - 1]?.trim() === '') continue;
+        collapsed.push(ln);
+      }
+      lines = collapsed;
+    }
+    if (lines.length > MAX_CODE_LINES) {
+      lines = lines.slice(0, MAX_CODE_LINES);
+    }
+  }
+  return lines
+    .map((ln) => (ln.length > MAX_CODE_LINE_CHARS ? `${ln.slice(0, MAX_CODE_LINE_CHARS - 1)}…` : ln))
+    .join('\n');
+}
+
+/**
+ * Deterministic LLM response normalizer & auto-healer for Stage 2 / Stage 2.5 SceneScript JSON.
+ * Unwraps common wrapper objects, synthesizes missing/flat/snake_case episodeMeta from fallbackMeta,
+ * repairs overlong code lines/snapshots, resolves cross-reference mismatches, and orders beats by chapter
+ * before strict `validateSceneScript` runs.
+ */
+export function normalizeLlmSceneScriptPayload(
+  raw: unknown,
+  options?: {
+    fallbackMeta?: SceneScriptFallbackMeta;
+    previousPartial?: Record<string, unknown>;
+  }
+): unknown {
+  const unwrapped = unwrapSceneScriptRoot(raw);
+  if (!unwrapped) return raw;
+
+  const prev = options?.previousPartial ? unwrapSceneScriptRoot(options.previousPartial) : null;
+  const doc: Record<string, unknown> = prev ? { ...prev, ...unwrapped } : { ...unwrapped };
+  const fb = options?.fallbackMeta;
+
+  // 1. Synthesize episodeMeta deterministically from any nested, snake_case, flat, or fallback fields
+  const rawMetaCandidates = [
+    doc.episodeMeta,
+    doc.episode_meta,
+    doc.metadata,
+    doc.meta,
+    isPlainRecord(doc.episode) ? doc.episode : null,
+    prev?.episodeMeta,
+    prev?.episode_meta,
+  ].filter(isPlainRecord);
+  const mergedMeta: Record<string, unknown> = Object.assign({}, ...rawMetaCandidates.reverse());
+
+  const rawScenesArr = Array.isArray(doc.scenes)
+    ? doc.scenes
+    : Array.isArray(prev?.scenes)
+      ? (prev!.scenes as unknown[])
+      : [];
+  const rawChaptersArr = Array.isArray(doc.chapters)
+    ? doc.chapters
+    : Array.isArray(prev?.chapters)
+      ? (prev!.chapters as unknown[])
+      : [];
+  const firstSceneTitle = isPlainRecord(rawScenesArr[0]) ? pickStr(rawScenesArr[0].title) : '';
+  const firstChapterTitle = isPlainRecord(rawChaptersArr[0]) ? pickStr(rawChaptersArr[0].title) : '';
+
+  const keyword = pickStr(
+    mergedMeta.keyword,
+    doc.keyword,
+    doc.topic,
+    fb?.keyword,
+    firstSceneTitle,
+    firstChapterTitle,
+    'Technical Deep Dive'
+  );
+  const titleBase = pickStr(
+    mergedMeta.title,
+    mergedMeta.episodeTitle,
+    mergedMeta.episode_title,
+    doc.title,
+    doc.episodeTitle,
+    fb?.title,
+    keyword
+  );
+  const focusAngle = pickStr(
+    mergedMeta.focusAngle,
+    mergedMeta.focus_angle,
+    doc.focusAngle,
+    doc.focus_angle,
+    fb?.focusAngle,
+    '内部構造・コード実装・運用トレードオフの深堀り'
+  );
+  const episodeId = pickStr(
+    mergedMeta.episodeId,
+    mergedMeta.episode_id,
+    doc.episodeId,
+    doc.episode_id,
+    fb?.episodeId,
+    `dd-${Date.now()}`
+  );
+  const recordedAt = pickStr(
+    mergedMeta.recordedAt,
+    mergedMeta.recorded_at,
+    doc.recordedAt,
+    doc.recorded_at,
+    fb?.recordedAt,
+    new Date().toISOString()
+  );
+  const rawTheme = pickStr(mergedMeta.theme, doc.theme, fb?.theme);
+  const theme: DeepDiveThemeMode = rawTheme === 'paper_light' ? 'paper_light' : 'dark_chassis';
+
+  const episodeMeta = {
+    episodeId,
+    keyword,
+    focusAngle,
+    title: titleBase.startsWith('[Deep Dive]') ? titleBase : `[Deep Dive] ${titleBase}`,
+    recordedAt,
+    fps: 30 as const,
+    width: 1920 as const,
+    height: 1080 as const,
+    theme,
+  };
+
+  // 2. Normalize sources[]
+  const rawSourcesInput = Array.isArray(doc.sources)
+    ? doc.sources
+    : Array.isArray(doc.references)
+      ? doc.references
+      : Array.isArray(doc.primarySources)
+        ? doc.primarySources
+        : Array.isArray(doc.primary_sources)
+          ? doc.primary_sources
+          : Array.isArray(prev?.sources)
+            ? (prev!.sources as unknown[])
+            : [];
+
+  const validKinds = new Set([
+    'official_docs',
+    'rfc_spec',
+    'github_repo',
+    'github_pr_issue',
+    'benchmark_article',
+  ]);
+  const usedRefIds = new Set<string>();
+  const normalizedSources: DeepDiveSourceRef[] = [];
+  const fallbackUrlPool = (fb?.fallbackUrls || []).filter((item) => Boolean(cleanHttpUrl(item.url)));
+
+  rawSourcesInput.forEach((sRaw, idx) => {
+    if (!isPlainRecord(sRaw)) return;
+    let baseRef = pickStr(sRaw.refId, sRaw.ref_id, sRaw.id, sRaw.sourceId, `src-${idx + 1}`);
+    if (usedRefIds.has(baseRef)) {
+      let suffix = 2;
+      while (usedRefIds.has(`${baseRef}-${suffix}`)) suffix++;
+      baseRef = `${baseRef}-${suffix}`;
+    }
+    usedRefIds.add(baseRef);
+
+    const fallbackEntry = fallbackUrlPool[idx] || fallbackUrlPool[0];
+    const url =
+      cleanHttpUrl(sRaw.url || sRaw.href || sRaw.link) ||
+      (fallbackEntry ? cleanHttpUrl(fallbackEntry.url) : '') ||
+      `https://www.google.com/search?q=${encodeURIComponent(keyword)}`;
+    const srcTitle = pickStr(sRaw.title, sRaw.name, sRaw.label, fallbackEntry?.title, `${keyword} Primary Reference ${idx + 1}`);
+    const rawKind = pickStr(sRaw.kind, sRaw.type).toLowerCase();
+    const kind = (validKinds.has(rawKind) ? rawKind : 'official_docs') as SourceRefKind;
+    const accessedDate = pickStr(
+      sRaw.accessedDate,
+      sRaw.accessed_date,
+      recordedAt.slice(0, 10)
+    );
+    normalizedSources.push({
+      refId: baseRef,
+      title: srcTitle,
+      url,
+      kind,
+      accessedDate,
+    });
+  });
+
+  if (normalizedSources.length === 0) {
+    if (fallbackUrlPool.length > 0) {
+      fallbackUrlPool.slice(0, 3).forEach((entry, idx) => {
+        normalizedSources.push({
+          refId: `src-${idx + 1}`,
+          title: pickStr(entry.title, `${keyword} Primary Source ${idx + 1}`),
+          url: cleanHttpUrl(entry.url),
+          kind: 'official_docs',
+          accessedDate: recordedAt.slice(0, 10),
+        });
+      });
+    } else {
+      normalizedSources.push({
+        refId: 'src-1',
+        title: `${keyword} Technical Documentation`,
+        url: `https://www.google.com/search?q=${encodeURIComponent(keyword)}`,
+        kind: 'official_docs',
+        accessedDate: recordedAt.slice(0, 10),
+      });
+    }
+  }
+  const validSourceIds = new Set(normalizedSources.map((s) => s.refId));
+  const defaultSourceRefId = normalizedSources[0].refId;
+
+  // 3. Normalize scenes[]
+  const usedSceneIds = new Set<string>();
+  const normalizedScenes: Record<string, unknown>[] = [];
+  const supportedLangs = new Set([
+    'typescript',
+    'javascript',
+    'python',
+    'go',
+    'rust',
+    'bash',
+    'json',
+    'yaml',
+    'sql',
+    'http',
+  ]);
+  const validNodeKinds = new Set(['client', 'service', 'worker', 'store', 'queue', 'external']);
+
+  rawScenesArr.forEach((scRaw, idx) => {
+    if (!isPlainRecord(scRaw)) return;
+    const type = normalizeSceneType(scRaw.type ?? scRaw.sceneType ?? scRaw.scene_type ?? scRaw.kind);
+    if (!type) return;
+
+    let sceneId = pickStr(scRaw.sceneId, scRaw.scene_id, scRaw.id, `sc-${type}-${idx + 1}`);
+    if (usedSceneIds.has(sceneId)) {
+      let suffix = 2;
+      while (usedSceneIds.has(`${sceneId}-${suffix}`)) suffix++;
+      sceneId = `${sceneId}-${suffix}`;
+    }
+    usedSceneIds.add(sceneId);
+
+    if (type === 'arch_flow') {
+      const title = pickStr(scRaw.title, scRaw.heading, scRaw.label, `${keyword} アーキテクチャ構成`);
+      const rawZones = Array.isArray(scRaw.zones) ? scRaw.zones.filter(isPlainRecord) : [];
+      const zones = rawZones
+        .map((z, zi) => ({
+          zoneId: pickStr(z.zoneId, z.zone_id, z.id, `z-${zi + 1}`),
+          label: pickStr(z.label, z.title, z.name, `zone ${zi + 1}`),
+        }))
+        .slice(0, 4);
+
+      const rawNodes = Array.isArray(scRaw.nodes) ? scRaw.nodes.filter(isPlainRecord) : [];
+      const usedNodeIds = new Set<string>();
+      const nodes = rawNodes.slice(0, 8).map((n, ni) => {
+        let nodeId = pickStr(n.nodeId, n.node_id, n.id, `n-${ni + 1}`);
+        if (usedNodeIds.has(nodeId)) nodeId = `${nodeId}-${ni + 1}`;
+        usedNodeIds.add(nodeId);
+        const rawKind = pickStr(n.kind, n.type, 'service').toLowerCase();
+        return {
+          nodeId,
+          label: pickStr(n.label, n.name, n.title, nodeId),
+          ...(pickStr(n.sublabel, n.sub_label, n.subtitle, n.role)
+            ? { sublabel: pickStr(n.sublabel, n.sub_label, n.subtitle, n.role) }
+            : {}),
+          kind: validNodeKinds.has(rawKind) ? rawKind : 'service',
+          ...(pickStr(n.zoneId, n.zone_id, n.zone) ? { zoneId: pickStr(n.zoneId, n.zone_id, n.zone) } : {}),
+        };
+      });
+      if (nodes.length === 1) {
+        const extraId = usedNodeIds.has('n-target') ? 'n-target-2' : 'n-target';
+        usedNodeIds.add(extraId);
+        nodes.push({
+          nodeId: extraId,
+          label: `${keyword} Core`,
+          kind: 'service',
+        });
+      }
+      if (nodes.length < 2) return;
+
+      const rawEdges = Array.isArray(scRaw.edges) ? scRaw.edges.filter(isPlainRecord) : [];
+      const edges = rawEdges
+        .map((e, ei) => ({
+          edgeId: pickStr(e.edgeId, e.edge_id, e.id, `e-${ei + 1}`),
+          from: pickStr(e.from, e.source, e.fromNodeId),
+          to: pickStr(e.to, e.target, e.toNodeId),
+          ...(pickStr(e.protocolLabel, e.protocol_label, e.label)
+            ? { protocolLabel: pickStr(e.protocolLabel, e.protocol_label, e.label) }
+            : {}),
+          style: e.style === 'dashed' ? 'dashed' : 'solid',
+        }))
+        .filter((e) => usedNodeIds.has(e.from) && usedNodeIds.has(e.to));
+
+      normalizedScenes.push({
+        sceneId,
+        type,
+        title,
+        direction: scRaw.direction === 'TB' ? 'TB' : 'LR',
+        ...(zones.length > 0 ? { zones } : {}),
+        nodes,
+        edges,
+      });
+    } else if (type === 'code_morph') {
+      const filePath = pickStr(scRaw.filePath, scRaw.file_path, scRaw.path, scRaw.filename, scRaw.title, 'src/index.ts');
+      const rawLang = pickStr(scRaw.language, scRaw.lang, 'typescript').toLowerCase();
+      const language = supportedLangs.has(rawLang)
+        ? rawLang
+        : rawLang === 'ts' || rawLang === 'tsx'
+          ? 'typescript'
+          : rawLang === 'js' || rawLang === 'jsx'
+            ? 'javascript'
+            : rawLang === 'py'
+              ? 'python'
+              : rawLang === 'sh' || rawLang === 'shell'
+                ? 'bash'
+                : 'typescript';
+
+      let rawSnaps = Array.isArray(scRaw.snapshots)
+        ? scRaw.snapshots.filter(isPlainRecord)
+        : Array.isArray(scRaw.versions)
+          ? (scRaw.versions as unknown[]).filter(isPlainRecord)
+          : [];
+      if (rawSnaps.length === 0 && typeof scRaw.code === 'string') {
+        rawSnaps = [{ snapshotId: 'snap-1', tabLabel: 'Implementation', code: scRaw.code }];
+      }
+      if (
+        rawSnaps.length === 0 &&
+        (typeof scRaw.beforeCode === 'string' || typeof scRaw.afterCode === 'string')
+      ) {
+        if (typeof scRaw.beforeCode === 'string') {
+          rawSnaps.push({ snapshotId: 'snap-before', tabLabel: 'Before', code: scRaw.beforeCode });
+        }
+        if (typeof scRaw.afterCode === 'string') {
+          rawSnaps.push({ snapshotId: 'snap-after', tabLabel: 'After', code: scRaw.afterCode });
+        }
+      }
+
+      const snapshots = rawSnaps
+        .map((sn, si) => {
+          const codeVal =
+            typeof sn.code === 'string'
+              ? sn.code
+              : Array.isArray(sn.lines)
+                ? sn.lines.map(String).join('\n')
+                : '';
+          if (!codeVal.trim()) return null;
+          const snapshotId = pickStr(sn.snapshotId, sn.snapshot_id, sn.id, `snap-${si + 1}`);
+          const tabLabel = pickStr(sn.tabLabel, sn.tab_label, sn.label, sn.title, snapshotId);
+          return {
+            snapshotId,
+            tabLabel,
+            code: normalizeCodeBlock(codeVal),
+          };
+        })
+        .filter(Boolean);
+
+      if (snapshots.length === 0) return;
+      normalizedScenes.push({
+        sceneId,
+        type,
+        filePath,
+        language,
+        ...(pickStr(scRaw.runtimeTag, scRaw.runtime_tag)
+          ? { runtimeTag: pickStr(scRaw.runtimeTag, scRaw.runtime_tag) }
+          : {}),
+        snapshots,
+      });
+    } else if (type === 'source_spotlight') {
+      const candidateRef = pickStr(scRaw.sourceRefId, scRaw.source_ref_id, scRaw.refId, scRaw.sourceId);
+      const sourceRefId = validSourceIds.has(candidateRef) ? candidateRef : defaultSourceRefId;
+      const matchedSrc = normalizedSources.find((s) => s.refId === sourceRefId) || normalizedSources[0];
+      const highlights = Array.isArray(scRaw.highlights)
+        ? scRaw.highlights.map((h) => String(h || '').trim()).filter(Boolean)
+        : [];
+      const sectionHeading = pickStr(
+        scRaw.sectionHeading,
+        scRaw.section_heading,
+        scRaw.heading,
+        scRaw.title,
+        matchedSrc.title
+      );
+      const verbatimQuote = pickStr(
+        scRaw.verbatimQuote,
+        scRaw.verbatim_quote,
+        scRaw.quote,
+        scRaw.excerpt,
+        highlights[0],
+        sectionHeading
+      );
+      const regions = Array.isArray(scRaw.regions)
+        ? scRaw.regions.filter(isPlainRecord).map((reg, ri) => ({
+            regionId: pickStr(reg.regionId, reg.region_id, reg.id, `reg-${ri + 1}`),
+            ...(pickStr(reg.label, reg.title) ? { label: pickStr(reg.label, reg.title) } : {}),
+            xPct: Math.max(0, Math.min(95, Number(reg.xPct) || 4)),
+            yPct: Math.max(0, Math.min(95, Number(reg.yPct) || 26)),
+            wPct: Math.max(5, Math.min(100, Number(reg.wPct) || 44)),
+            hPct: Math.max(5, Math.min(100, Number(reg.hPct) || 56)),
+          }))
+        : undefined;
+
+      normalizedScenes.push({
+        sceneId,
+        type,
+        sourceRefId,
+        sectionHeading,
+        verbatimQuote,
+        ...(highlights.length > 0 ? { highlights } : {}),
+        ...(regions && regions.length > 0 ? { regions } : {}),
+      });
+    } else if (type === 'tradeoff_matrix') {
+      const title = pickStr(scRaw.title, scRaw.heading, `${keyword} 設計トレードオフ比較`);
+      const rawHeaders = Array.isArray(scRaw.optionHeaders)
+        ? scRaw.optionHeaders
+        : Array.isArray(scRaw.option_headers)
+          ? scRaw.option_headers
+          : Array.isArray(scRaw.headers)
+            ? scRaw.headers
+            : Array.isArray(scRaw.columns)
+              ? scRaw.columns
+              : [];
+      const optionHeaders = rawHeaders
+        .map((h) => (typeof h === 'string' ? h.trim() : isPlainRecord(h) ? pickStr(h.label, h.title, h.text) : String(h || '').trim()))
+        .filter(Boolean)
+        .slice(0, 4);
+      while (optionHeaders.length < 2) {
+        optionHeaders.push(optionHeaders.length === 0 ? '従来方式' : '採用方式');
+      }
+
+      const rawRows = Array.isArray(scRaw.rows)
+        ? scRaw.rows.filter(isPlainRecord)
+        : Array.isArray(scRaw.criteria)
+          ? (scRaw.criteria as unknown[]).filter(isPlainRecord)
+          : [];
+      const rows = rawRows.map((r, ri) => {
+        const rowId = pickStr(r.rowId, r.row_id, r.id, `r-${ri + 1}`);
+        const criterion = pickStr(r.criterion, r.label, r.title, r.name, `評価軸 ${ri + 1}`);
+        const rawCells = Array.isArray(r.cells)
+          ? r.cells
+          : Array.isArray(r.values)
+            ? r.values
+            : [];
+        const cells = Array.from({ length: optionHeaders.length }, (_, ci) => {
+          const cell = rawCells[ci];
+          if (typeof cell === 'string' || typeof cell === 'number') {
+            return { text: String(cell).trim() || '-', emphasis: 'neutral' as const };
+          }
+          if (isPlainRecord(cell)) {
+            const emp = pickStr(cell.emphasis).toLowerCase();
+            return {
+              text: pickStr(cell.text, cell.value, cell.label, '-'),
+              emphasis:
+                emp === 'advantage' || emp === 'caution' || emp === 'neutral'
+                  ? emp
+                  : ('neutral' as const),
+            };
+          }
+          return { text: '-', emphasis: 'neutral' as const };
+        });
+        return { rowId, criterion, cells };
+      });
+      if (rows.length === 0) return;
+
+      const decisionRule = pickStr(
+        scRaw.decisionRule,
+        scRaw.decision_rule,
+        scRaw.conclusion,
+        scRaw.summary,
+        `${keyword} の本番要件と運用コストに応じて選択する`
+      );
+      normalizedScenes.push({
+        sceneId,
+        type,
+        title,
+        optionHeaders,
+        rows,
+        decisionRule,
+      });
+    } else if (type === 'trace_log') {
+      const title = pickStr(scRaw.title, scRaw.heading, `${keyword} 実行・通信トレース`);
+      const provRaw = pickStr(scRaw.provenance).toUpperCase();
+      const provenance = provRaw === 'CAPTURED' ? 'CAPTURED' : 'ILLUSTRATIVE';
+      const layout = scRaw.layout === 'terminal_stream' ? 'terminal_stream' : 'protocol_exchange';
+      const rawActors = Array.isArray(scRaw.actors)
+        ? scRaw.actors.map((a) => String(a || '').trim()).filter(Boolean)
+        : [];
+      const actors =
+        rawActors.length >= 2
+          ? ([rawActors[0], rawActors[1]] as [string, string])
+          : rawActors.length === 1
+            ? ([rawActors[0], 'Target'] as [string, string])
+            : undefined;
+
+      const rawEntries = Array.isArray(scRaw.entries)
+        ? scRaw.entries
+        : Array.isArray(scRaw.logs)
+          ? scRaw.logs
+          : Array.isArray(scRaw.events)
+            ? scRaw.events
+            : [];
+      const validDirs = new Set(['req', 'res', 'err', 'info']);
+      const entries = rawEntries
+        .map((eRaw, ei) => {
+          if (typeof eRaw === 'string' && eRaw.trim()) {
+            return {
+              entryId: `tr-${ei + 1}`,
+              timestampLabel: `+${ei * 15}ms`,
+              direction: 'info',
+              headline: eRaw.trim(),
+            };
+          }
+          if (!isPlainRecord(eRaw)) return null;
+          const headline = pickStr(eRaw.headline, eRaw.message, eRaw.title, eRaw.line, eRaw.text);
+          if (!headline) return null;
+          const rawDir = pickStr(eRaw.direction, eRaw.dir, eRaw.kind, 'info').toLowerCase();
+          const direction = validDirs.has(rawDir)
+            ? rawDir
+            : rawDir.startsWith('req')
+              ? 'req'
+              : rawDir.startsWith('res')
+                ? 'res'
+                : rawDir.startsWith('err')
+                  ? 'err'
+                  : 'info';
+          const payload = pickStr(eRaw.payload, eRaw.body, eRaw.detail, eRaw.data);
+          return {
+            entryId: pickStr(eRaw.entryId, eRaw.entry_id, eRaw.id, `tr-${ei + 1}`),
+            timestampLabel: pickStr(eRaw.timestampLabel, eRaw.timestamp_label, eRaw.timestamp, `+${ei * 15}ms`),
+            direction,
+            headline,
+            ...(payload ? { payload } : {}),
+          };
+        })
+        .filter(Boolean);
+
+      if (entries.length === 0) return;
+      normalizedScenes.push({
+        sceneId,
+        type,
+        title,
+        provenance,
+        layout,
+        ...(actors ? { actors } : {}),
+        entries,
+      });
+    }
+  });
+
+  if (normalizedScenes.length === 0) {
+    return {
+      ...doc,
+      schemaVersion: '1.0',
+      episodeMeta,
+      sources: normalizedSources,
+    };
+  }
+
+  const sceneById = new Map<string, Record<string, unknown>>();
+  normalizedScenes.forEach((sc) => sceneById.set(String(sc.sceneId), sc));
+
+  // 4. Normalize chapters[]
+  const usedChapterIds = new Set<string>();
+  let normalizedChapters = rawChaptersArr
+    .filter(isPlainRecord)
+    .map((c, idx) => {
+      let chapterId = pickStr(c.chapterId, c.chapter_id, c.id, `ch-${String(idx + 1).padStart(2, '0')}`);
+      if (usedChapterIds.has(chapterId)) {
+        chapterId = `${chapterId}-${idx + 1}`;
+      }
+      usedChapterIds.add(chapterId);
+      return {
+        chapterId,
+        indexLabel: String(idx + 1).padStart(2, '0'),
+        title: pickStr(c.title, c.heading, c.name, `チャプター ${idx + 1}`),
+      };
+    });
+
+  if (normalizedChapters.length < 2) {
+    normalizedChapters = [
+      {
+        chapterId: normalizedChapters[0]?.chapterId || 'ch-01',
+        indexLabel: '01',
+        title: normalizedChapters[0]?.title || `${keyword} の背景課題と基本構造`,
+      },
+      {
+        chapterId: normalizedChapters[0]?.chapterId === 'ch-02' ? 'ch-02-b' : 'ch-02',
+        indexLabel: '02',
+        title: '実装コード差分と運用トレードオフ',
+      },
+    ];
+  }
+
+  const chapterOrderMap = new Map<string, number>();
+  normalizedChapters.forEach((c, idx) => chapterOrderMap.set(c.chapterId, idx));
+
+  // 5. Normalize beats[]
+  const rawBeatsArr = Array.isArray(doc.beats)
+    ? doc.beats
+    : Array.isArray(prev?.beats)
+      ? (prev!.beats as unknown[])
+      : [];
+
+  const codeMorphUseCounts = new Map<string, number>();
+  const normalizedBeatsPrelim: Array<{ beat: Record<string, unknown>; chOrder: number; origIdx: number }> = [];
+
+  rawBeatsArr.forEach((bRaw, idx) => {
+    if (!isPlainRecord(bRaw)) return;
+    const spokenRaw = pickStr(
+      bRaw.spokenText,
+      bRaw.spoken_text,
+      bRaw.text,
+      bRaw.dialogue,
+      bRaw.narration,
+      bRaw.subtitleText,
+      bRaw.subtitle_text
+    );
+    const subtitleRaw = pickStr(
+      bRaw.subtitleText,
+      bRaw.subtitle_text,
+      bRaw.subtitle,
+      bRaw.caption,
+      bRaw.summary,
+      spokenRaw.slice(0, 76)
+    );
+    if (!spokenRaw || !subtitleRaw) return;
+
+    const rawSpeaker = pickStr(bRaw.speaker, bRaw.role).toLowerCase();
+    let speaker: DeepDiveSpeaker;
+    if (
+      rawSpeaker === 'kai' ||
+      rawSpeaker === 'hosta' ||
+      rawSpeaker === 'host_a' ||
+      rawSpeaker === 'architect' ||
+      rawSpeaker.includes('カイ')
+    ) {
+      speaker = 'kai';
+    } else if (
+      rawSpeaker === 'mio' ||
+      rawSpeaker === 'hostb' ||
+      rawSpeaker === 'host_b' ||
+      rawSpeaker === 'reviewer' ||
+      rawSpeaker.includes('ミオ')
+    ) {
+      speaker = 'mio';
+    } else {
+      speaker = idx % 2 === 0 ? 'mio' : 'kai';
+    }
+
+    const rawVis = isPlainRecord(bRaw.visual) ? { ...bRaw.visual } : {};
+    const requestedSceneId = pickStr(bRaw.sceneId, bRaw.scene_id, rawVis.sceneId);
+    const requestedType = normalizeSceneType(
+      rawVis.sceneType ?? rawVis.scene_type ?? bRaw.sceneType ?? bRaw.scene_type
+    );
+
+    let targetScene = requestedSceneId ? sceneById.get(requestedSceneId) : undefined;
+    if (!targetScene && requestedType) {
+      targetScene = normalizedScenes.find((s) => s.type === requestedType);
+    }
+    if (!targetScene) {
+      targetScene = normalizedScenes[Math.min(normalizedScenes.length - 1, idx % normalizedScenes.length)];
+    }
+    const sceneId = String(targetScene.sceneId);
+    const sceneType = targetScene.type as ScenePrimitiveType;
+
+    let visual: Record<string, unknown> = { ...rawVis, sceneType };
+    if (sceneType === 'arch_flow') {
+      const validNodes = new Set(
+        ((targetScene.nodes as Array<Record<string, unknown>>) || []).map((n) => String(n.nodeId))
+      );
+      const validEdges = new Set(
+        ((targetScene.edges as Array<Record<string, unknown>>) || []).map((e) => String(e.edgeId))
+      );
+      const activeNodeIds = Array.isArray(rawVis.activeNodeIds)
+        ? rawVis.activeNodeIds.map(String).filter((id) => validNodes.has(id))
+        : [];
+      const activeEdgeIds = Array.isArray(rawVis.activeEdgeIds)
+        ? rawVis.activeEdgeIds.map(String).filter((id) => validEdges.has(id))
+        : [];
+      const calloutRaw = isPlainRecord(rawVis.callout) ? rawVis.callout : null;
+      const calloutTarget = calloutRaw ? pickStr(calloutRaw.targetNodeId, calloutRaw.nodeId) : '';
+      const calloutText = calloutRaw ? pickStr(calloutRaw.text, calloutRaw.label) : '';
+      visual = {
+        sceneType: 'arch_flow',
+        activeNodeIds: activeNodeIds.length > 0 ? activeNodeIds : Array.from(validNodes).slice(0, 2),
+        activeEdgeIds,
+        packetFlow: rawVis.packetFlow !== false,
+        dimInactive: rawVis.dimInactive !== false,
+        ...(calloutTarget && validNodes.has(calloutTarget) && calloutText
+          ? { callout: { targetNodeId: calloutTarget, text: calloutText } }
+          : {}),
+      };
+    } else if (sceneType === 'code_morph') {
+      const snaps = (targetScene.snapshots as Array<{ snapshotId: string; code: string }>) || [];
+      const useCount = codeMorphUseCounts.get(sceneId) || 0;
+      codeMorphUseCounts.set(sceneId, useCount + 1);
+      const reqSnap = pickStr(rawVis.snapshotId, rawVis.snapshot_id);
+      const matchedSnap =
+        snaps.find((s) => s.snapshotId === reqSnap) ||
+        snaps[Math.min(snaps.length - 1, useCount)] ||
+        snaps[0];
+      const maxLine = Math.max(1, matchedSnap.code.split('\n').length);
+      const focusLineRanges = Array.isArray(rawVis.focusLineRanges)
+        ? rawVis.focusLineRanges
+            .map((rng) => {
+              if (!Array.isArray(rng) || rng.length < 2) return null;
+              const a = Math.max(1, Math.min(maxLine, Math.round(Number(rng[0]) || 1)));
+              const b = Math.max(a, Math.min(maxLine, Math.round(Number(rng[1]) || a)));
+              return [a, b] as [number, number];
+            })
+            .filter(Boolean)
+        : undefined;
+
+      let inspectorNote: { heading: string; points: string[] } | undefined;
+      if (typeof rawVis.inspectorNote === 'string' && rawVis.inspectorNote.trim()) {
+        inspectorNote = { heading: 'Code Focus', points: [rawVis.inspectorNote.trim()] };
+      } else if (isPlainRecord(rawVis.inspectorNote)) {
+        const pts = Array.isArray(rawVis.inspectorNote.points)
+          ? rawVis.inspectorNote.points.map((p) => String(p || '').trim()).filter(Boolean)
+          : [];
+        const heading = pickStr(rawVis.inspectorNote.heading, rawVis.inspectorNote.title, 'Code Focus');
+        if (pts.length > 0) {
+          inspectorNote = { heading, points: pts.slice(0, 4) };
+        }
+      }
+
+      visual = {
+        sceneType: 'code_morph',
+        snapshotId: matchedSnap.snapshotId,
+        ...(focusLineRanges && focusLineRanges.length > 0 ? { focusLineRanges } : {}),
+        ...(inspectorNote ? { inspectorNote } : {}),
+      };
+    } else if (sceneType === 'source_spotlight') {
+      const regions = (targetScene.regions as Array<{ regionId: string }> | undefined) || [];
+      const reqReg = pickStr(rawVis.activeRegionId, rawVis.active_region_id);
+      const validReg = regions.some((r) => r.regionId === reqReg)
+        ? reqReg
+        : regions[0]?.regionId || null;
+      visual = {
+        sceneType: 'source_spotlight',
+        activeRegionId: validReg,
+        ...(pickStr(rawVis.annotationText, rawVis.annotation_text, rawVis.note)
+          ? { annotationText: pickStr(rawVis.annotationText, rawVis.annotation_text, rawVis.note) }
+          : {}),
+      };
+    } else if (sceneType === 'tradeoff_matrix') {
+      const allRowIds = ((targetScene.rows as Array<{ rowId: string }>) || []).map((r) => r.rowId);
+      const reqRows = Array.isArray(rawVis.visibleRowIds)
+        ? rawVis.visibleRowIds.map(String).filter((id) => allRowIds.includes(id))
+        : [];
+      const visibleRowIds = reqRows.length > 0 ? reqRows : allRowIds;
+      const reqActiveRow = pickStr(rawVis.activeRowId, rawVis.active_row_id);
+      visual = {
+        sceneType: 'tradeoff_matrix',
+        visibleRowIds,
+        activeRowId: visibleRowIds.includes(reqActiveRow)
+          ? reqActiveRow
+          : visibleRowIds[visibleRowIds.length - 1],
+        ...(typeof rawVis.activeOptionIndex === 'number'
+          ? { activeOptionIndex: rawVis.activeOptionIndex }
+          : {}),
+        showDecisionRule: Boolean(rawVis.showDecisionRule ?? true),
+      };
+    } else if (sceneType === 'trace_log') {
+      const allEntryIds = ((targetScene.entries as Array<{ entryId: string }>) || []).map(
+        (e) => e.entryId
+      );
+      const reqEntries = Array.isArray(rawVis.visibleEntryIds)
+        ? rawVis.visibleEntryIds.map(String).filter((id) => allEntryIds.includes(id))
+        : [];
+      const visibleEntryIds = reqEntries.length > 0 ? reqEntries : allEntryIds;
+      const reqActive = pickStr(rawVis.activeEntryId, rawVis.active_entry_id);
+      const activeEntryId = visibleEntryIds.includes(reqActive)
+        ? reqActive
+        : visibleEntryIds[visibleEntryIds.length - 1] || allEntryIds[0];
+      const highlightTokens = Array.isArray(rawVis.highlightTokens)
+        ? rawVis.highlightTokens.map((t) => String(t || '').trim()).filter(Boolean)
+        : undefined;
+      visual = {
+        sceneType: 'trace_log',
+        visibleEntryIds,
+        activeEntryId,
+        ...(highlightTokens && highlightTokens.length > 0 ? { highlightTokens } : {}),
+      };
+    }
+
+    const reqChId = pickStr(bRaw.chapterId, bRaw.chapter_id);
+    let chOrder: number;
+    let chapterId: string;
+    if (reqChId && chapterOrderMap.has(reqChId)) {
+      chapterId = reqChId;
+      chOrder = chapterOrderMap.get(reqChId)!;
+    } else {
+      const proportionalIdx = Math.min(
+        normalizedChapters.length - 1,
+        Math.floor((idx / Math.max(1, rawBeatsArr.length)) * normalizedChapters.length)
+      );
+      chapterId = normalizedChapters[proportionalIdx].chapterId;
+      chOrder = proportionalIdx;
+    }
+
+    normalizedBeatsPrelim.push({
+      chOrder,
+      origIdx: idx,
+      beat: {
+        beatId: `beat-${String(idx + 1).padStart(2, '0')}`,
+        chapterId,
+        speaker,
+        spokenText: spokenRaw,
+        subtitleText: subtitleRaw,
+        sceneId,
+        visual,
+      },
+    });
+  });
+
+  // Stable-sort beats by chapter order so monotonic chapter order invariant always holds
+  normalizedBeatsPrelim.sort((a, b) => a.chOrder - b.chOrder || a.origIdx - b.origIdx);
+  const sortedBeats: Array<Record<string, unknown>> = normalizedBeatsPrelim.map((item, idx) => ({
+    ...item.beat,
+    beatId: `beat-${String(idx + 1).padStart(2, '0')}`,
+  }));
+
+  // Ensure every chapter has >= 1 beat AND at least 2 chapters exist
+  if (sortedBeats.length >= 2) {
+    const usedChSet = new Set(sortedBeats.map((b) => String(b.chapterId)));
+    let activeChapters = normalizedChapters.filter((c) => usedChSet.has(c.chapterId));
+    if (activeChapters.length < 2) {
+      // Split beats across the first two chapters
+      const chA = normalizedChapters[0];
+      const chB = normalizedChapters[1];
+      const splitAt = Math.max(1, Math.floor(sortedBeats.length / 2));
+      sortedBeats.forEach((b, idx) => {
+        b.chapterId = idx < splitAt ? chA.chapterId : chB.chapterId;
+      });
+      activeChapters = [chA, chB];
+    }
+    normalizedChapters = activeChapters.map((c, idx) => ({
+      ...c,
+      indexLabel: String(idx + 1).padStart(2, '0'),
+    }));
+  }
+
+  return {
+    schemaVersion: '1.0',
+    episodeMeta,
+    sources: normalizedSources,
+    chapters: normalizedChapters,
+    scenes: normalizedScenes,
+    beats: sortedBeats,
+  };
+}
+
 export function validateSceneScript(
   raw: unknown
 ): { ok: true; data: SceneScript } | { ok: false; issues: string[] } {
@@ -454,6 +1389,9 @@ export function validateSceneScript(
         issues.push(`SourceSpotlight scene "${sceneId}" requires verbatimQuote.`);
       }
     } else if (type === 'tradeoff_matrix') {
+      if (!isNonEmptyString(sc.title)) {
+        issues.push(`TradeoffMatrix scene "${sceneId}" requires title.`);
+      }
       const headers = Array.isArray(sc.optionHeaders) ? sc.optionHeaders : [];
       const rows = Array.isArray(sc.rows) ? sc.rows : [];
       if (headers.length < 2 || headers.length > 4) {
@@ -481,6 +1419,9 @@ export function validateSceneScript(
         issues.push(`TradeoffMatrix scene "${sceneId}" requires decisionRule.`);
       }
     } else if (type === 'trace_log') {
+      if (!isNonEmptyString(sc.title)) {
+        issues.push(`TraceLog scene "${sceneId}" requires title.`);
+      }
       if (sc.provenance !== 'CAPTURED' && sc.provenance !== 'ILLUSTRATIVE') {
         issues.push(
           `TraceLog scene "${sceneId}" provenance must be "CAPTURED" or "ILLUSTRATIVE".`
@@ -523,6 +1464,7 @@ export function validateSceneScript(
           snapshots: sTyped.snapshots.map((sn) => ({
             ...sn,
             snapshotId: sn.snapshotId.trim(),
+            tabLabel: isNonEmptyString(sn.tabLabel) ? sn.tabLabel.trim() : sn.snapshotId.trim(),
           })),
         };
       } else if (type === 'source_spotlight') {

@@ -1236,8 +1236,8 @@ export async function renderDeepDiveToMp4(
   onProgress?: (msg: string) => void,
   renderOptions?: { forceQuoteFallback?: boolean }
 ): Promise<{ blob: Blob; fileName: string; durationSec: number }> {
-  if (typeof VideoEncoder === 'undefined' || typeof AudioEncoder === 'undefined') {
-    throw new Error('このブラウザ環境は WebCodecs (VideoEncoder/AudioEncoder) に未対応です。');
+  if (typeof VideoEncoder === 'undefined') {
+    throw new Error('このブラウザ環境は WebCodecs (VideoEncoder) に未対応です。');
   }
 
   onProgress?.('チャプター音声を確認・タイムライン同期中...');
@@ -1330,18 +1330,119 @@ export async function renderDeepDiveToMp4(
     throw new Error('MP4 描画用 Canvas を作成できませんでした。');
   }
 
+  // Negotiate supported video encoder (H.264 AVC preferred -> VP9 -> AV1 fallback for open-source Chromium)
+  let videoCodec = 'avc1.42001f';
+  let muxerVideoCodec: 'avc' | 'vp9' | 'av1' = 'avc';
+  if (typeof VideoEncoder.isConfigSupported === 'function') {
+    const candidateVideoCodecs: Array<{ encoderCodec: string; muxCodec: 'avc' | 'vp9' | 'av1' }> = [
+      { encoderCodec: 'avc1.42001f', muxCodec: 'avc' },
+      { encoderCodec: 'avc1.4d001f', muxCodec: 'avc' },
+      { encoderCodec: 'avc1.64001f', muxCodec: 'avc' },
+      { encoderCodec: 'avc1.42E01F', muxCodec: 'avc' },
+      { encoderCodec: 'vp09.00.31.08', muxCodec: 'vp9' },
+      { encoderCodec: 'vp09.00.10.08', muxCodec: 'vp9' },
+      { encoderCodec: 'av01.0.04M.08', muxCodec: 'av1' },
+    ];
+    let matchedVideo: { encoderCodec: string; muxCodec: 'avc' | 'vp9' | 'av1' } | null = null;
+    for (const cand of candidateVideoCodecs) {
+      try {
+        const sup = await VideoEncoder.isConfigSupported({
+          codec: cand.encoderCodec,
+          width,
+          height,
+          bitrate: 900_000,
+          framerate: encodeFps,
+        });
+        if (sup?.supported) {
+          matchedVideo = cand;
+          break;
+        }
+      } catch {
+        // Try next profile/codec
+      }
+    }
+    if (!matchedVideo) {
+      throw new Error('このブラウザ環境は対応する VideoEncoder (H.264 / VP9 / AV1) をサポートしていません。');
+    }
+    videoCodec = matchedVideo.encoderCodec;
+    muxerVideoCodec = matchedVideo.muxCodec;
+  }
+
+  // Negotiate supported audio encoder (AAC at native rate -> AAC at 48kHz -> Opus at 48kHz -> video-only fallback)
+  let muxerAudioCodec: 'aac' | 'opus' | null = null;
+  let audioEncoderCodec = 'mp4a.40.2';
+  let encodeSampleRate = sampleRate;
+
+  if (typeof AudioEncoder !== 'undefined') {
+    if (typeof AudioEncoder.isConfigSupported === 'function') {
+      const audioCandidates: Array<{ encoderCodec: string; muxCodec: 'aac' | 'opus'; rate: number }> = [
+        { encoderCodec: 'mp4a.40.2', muxCodec: 'aac', rate: sampleRate },
+        ...(sampleRate !== 48000
+          ? [{ encoderCodec: 'mp4a.40.2', muxCodec: 'aac' as const, rate: 48000 }]
+          : []),
+        ...(sampleRate !== 44100
+          ? [{ encoderCodec: 'mp4a.40.2', muxCodec: 'aac' as const, rate: 44100 }]
+          : []),
+        { encoderCodec: 'opus', muxCodec: 'opus', rate: 48000 },
+      ];
+      for (const cand of audioCandidates) {
+        try {
+          const sup = await AudioEncoder.isConfigSupported({
+            codec: cand.encoderCodec,
+            numberOfChannels,
+            sampleRate: cand.rate,
+            bitrate: 96_000,
+          });
+          if (sup?.supported) {
+            muxerAudioCodec = cand.muxCodec;
+            audioEncoderCodec = cand.encoderCodec;
+            encodeSampleRate = cand.rate;
+            break;
+          }
+        } catch {
+          // Try next audio codec/rate
+        }
+      }
+    } else {
+      muxerAudioCodec = 'aac';
+    }
+  }
+
+  let effectiveChannelsData = channelsData;
+  if (muxerAudioCodec && encodeSampleRate !== sampleRate) {
+    const outSamples = Math.max(encodeSampleRate, Math.ceil(durationSec * encodeSampleRate));
+    effectiveChannelsData = channelsData.map((src) => {
+      const dst = new Float32Array(outSamples);
+      if (decodedChapters.size === 0 || src.length === 0) return dst;
+      const ratio = sampleRate / encodeSampleRate;
+      const maxSrc = src.length - 1;
+      for (let i = 0; i < outSamples; i++) {
+        const pos = i * ratio;
+        const idx = Math.min(maxSrc, Math.floor(pos));
+        const nextIdx = Math.min(maxSrc, idx + 1);
+        const frac = pos - idx;
+        dst[i] = src[idx] * (1 - frac) + src[nextIdx] * frac;
+      }
+      return dst;
+    });
+  }
+
   const muxer = new Muxer({
     target: new ArrayBufferTarget(),
     video: {
-      codec: 'avc',
+      codec: muxerVideoCodec,
       width,
       height,
     },
-    audio: {
-      codec: 'aac',
-      numberOfChannels,
-      sampleRate,
-    },
+    ...(muxerAudioCodec
+      ? {
+          audio: {
+            codec: muxerAudioCodec,
+            numberOfChannels,
+            sampleRate: encodeSampleRate,
+          },
+        }
+      : {}),
     fastStart: 'in-memory',
   });
 
@@ -1353,26 +1454,28 @@ export async function renderDeepDiveToMp4(
   });
 
   videoEncoder.configure({
-    codec: 'avc1.42001f',
+    codec: videoCodec,
     width,
     height,
     bitrate: 900_000,
     framerate: encodeFps,
   });
 
-  const audioEncoder = new AudioEncoder({
-    output: (chunk, meta) => muxer.addAudioChunk(chunk, meta),
-    error: (err) => {
-      throw err;
-    },
-  });
-
-  audioEncoder.configure({
-    codec: 'mp4a.40.2',
-    numberOfChannels,
-    sampleRate,
-    bitrate: 96_000,
-  });
+  let audioEncoder: AudioEncoder | null = null;
+  if (muxerAudioCodec && typeof AudioEncoder !== 'undefined') {
+    audioEncoder = new AudioEncoder({
+      output: (chunk, meta) => muxer.addAudioChunk(chunk, meta),
+      error: (err) => {
+        throw err;
+      },
+    });
+    audioEncoder.configure({
+      codec: audioEncoderCodec,
+      numberOfChannels,
+      sampleRate: encodeSampleRate,
+      bitrate: 96_000,
+    });
+  }
 
   const totalEncodeFrames = Math.max(1, Math.ceil(durationSec * encodeFps));
   const frameDurationUs = Math.round(1_000_000 / encodeFps);
@@ -1406,31 +1509,38 @@ export async function renderDeepDiveToMp4(
     vf.close();
   }
 
-  onProgress?.('音声トラックをマルチプレクス中...');
-  const chunkFrames = 1024;
-  const totalSamples = channelsData[0].length;
-  for (let offset = 0; offset < totalSamples; offset += chunkFrames) {
-    const frameCount = Math.min(chunkFrames, totalSamples - offset);
-    const planar = new Float32Array(frameCount * numberOfChannels);
-    for (let ch = 0; ch < numberOfChannels; ch++) {
-      planar.set(channelsData[ch].subarray(offset, offset + frameCount), ch * frameCount);
+  if (audioEncoder && muxerAudioCodec) {
+    onProgress?.('音声トラックをマルチプレクス中...');
+    const chunkFrames = 960; // Divisible by 48kHz Opus 20ms frames and valid for AAC
+    const totalSamples = effectiveChannelsData[0].length;
+    for (let offset = 0; offset < totalSamples; offset += chunkFrames) {
+      const rawRemaining = Math.min(chunkFrames, totalSamples - offset);
+      const frameCount = muxerAudioCodec === 'opus' ? chunkFrames : rawRemaining;
+      const planar = new Float32Array(frameCount * numberOfChannels);
+      for (let ch = 0; ch < numberOfChannels; ch++) {
+        planar.set(effectiveChannelsData[ch].subarray(offset, offset + rawRemaining), ch * frameCount);
+      }
+      const audioData = new AudioData({
+        format: 'f32-planar',
+        sampleRate: encodeSampleRate,
+        numberOfFrames: frameCount,
+        numberOfChannels,
+        timestamp: Math.round((offset / encodeSampleRate) * 1_000_000),
+        data: planar,
+      });
+      audioEncoder.encode(audioData);
+      audioData.close();
     }
-    const audioData = new AudioData({
-      format: 'f32-planar',
-      sampleRate,
-      numberOfFrames: frameCount,
-      numberOfChannels,
-      timestamp: Math.round((offset / sampleRate) * 1_000_000),
-      data: planar,
-    });
-    audioEncoder.encode(audioData);
-    audioData.close();
   }
 
   await videoEncoder.flush();
-  await audioEncoder.flush();
+  if (audioEncoder) {
+    await audioEncoder.flush();
+  }
   videoEncoder.close();
-  audioEncoder.close();
+  if (audioEncoder) {
+    audioEncoder.close();
+  }
 
   muxer.finalize();
   const { buffer } = muxer.target;

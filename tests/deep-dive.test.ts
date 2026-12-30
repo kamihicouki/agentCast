@@ -215,4 +215,127 @@ describe('Deep Dive Video Studio — SceneScript schema, 2-stage prompts & rams-
       .reduce((sum, b) => sum + (b.timing?.durationInFrames || 0), 0);
     expect(ch0Frames).toBe(Math.round(200.3 * 30));
   });
+
+  it('heals missing/snake_case/wrapped episodeMeta, overlong code_morph lines, string matrix cells, and Stage 2.5 partial patches', () => {
+    const base = createSampleDeepDiveScript('dd-heal');
+    // Simulate Turn 6 failure: schemaVersion present, episodeMeta missing, overlong code, HostA/ミオ speakers, string cells, out-of-order beat
+    const llmPayload = {
+      scene_script: {
+        schemaVersion: '1.0',
+        sources: [{ ref_id: 's1', title: 'Gemini 4 Leak Analysis', url: '<https://example.com/spec>' }],
+        chapters: [
+          { chapter_id: 'c1', title: '背景課題' },
+          { chapter_id: 'c2', title: 'コードとトレードオフ' },
+          { chapter_id: 'c-unused', title: '未使用チャプター' },
+        ],
+        scenes: [
+          {
+            scene_id: 'arch1',
+            type: 'ArchFlow',
+            nodes: [
+              { id: 'n1', label: 'Client' },
+              { id: 'n2', label: 'Server' },
+            ],
+          },
+          {
+            sceneId: 'spot1',
+            type: 'source-spotlight',
+            sourceRefId: 'missing-ref',
+            verbatimQuote: 'Single endpoint stateless transport.',
+          },
+          {
+            sceneId: 'trace1',
+            type: 'trace_log',
+            provenance: 'illustrative',
+            entries: ['POST /mcp -> 200 OK', { headline: 'Retry with inputResponses', direction: 'req' }],
+          },
+          {
+            sceneId: 'code1',
+            type: 'code_morph',
+            snapshots: [
+              {
+                snapshotId: 'sn1',
+                code: Array.from(
+                  { length: 26 },
+                  (_, i) =>
+                    `export const line_${i} = "${'x'.repeat(85)}"; // exceeds 76 chars and 22 lines`
+                ).join('\n'),
+              },
+            ],
+          },
+          {
+            sceneId: 'mat1',
+            type: 'tradeoff_matrix',
+            optionHeaders: ['旧方式', '新方式'],
+            rows: [{ criterion: '状態管理', cells: ['Stateful SSE', 'Stateless POST'] }],
+          },
+        ],
+        beats: [
+          {
+            chapterId: 'c2',
+            speaker: 'HostA',
+            spokenText: '後半チャプターのビートが先に来てしまっているケースを検証します。',
+            subtitleText: 'コード変形の検証',
+            sceneId: 'code1',
+            visual: { sceneType: 'code_morph', snapshotId: 'unknown-snap', inspectorNote: '自動変換メモ' },
+          },
+          {
+            chapterId: 'c1',
+            speaker: 'ミオ',
+            spokenText: '前半チャプターのビートです。アーキテクチャ全体を確認しましょう。',
+            subtitleText: '全体構成の確認',
+            sceneId: 'arch1',
+            visual: { sceneType: 'arch_flow' },
+          },
+          {
+            chapterId: 'c2',
+            speaker: 'kai',
+            spokenText: 'トレードオフ比較表とワイヤートレースを確認して判断基準をまとめます。',
+            subtitleText: 'トレードオフ判断基準',
+            sceneId: 'mat1',
+            visual: { sceneType: 'tradeoff_matrix' },
+          },
+        ],
+      },
+    };
+
+    const rawWithLeadingProseBrace = `承知しました。設定例 {"mode":"strict"} に従い出力します。\n\`\`\`json\n${JSON.stringify(llmPayload)}\n\`\`\`\n${SCENESCRIPT_SENTINEL}`;
+    const parsed = parseAndValidateSceneScriptResponse(rawWithLeadingProseBrace, {
+      fallbackMeta: {
+        episodeId: 'dd-from-bg',
+        keyword: 'Gemini 4 & MCP Architecture',
+        focusAngle: '内部プロトコルと実装差分',
+        recordedAt: '2026-12-30T00:00:00.000Z',
+      },
+    });
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.script.episodeMeta.episodeId).toBe('dd-from-bg');
+    expect(parsed.script.episodeMeta.keyword).toBe('Gemini 4 & MCP Architecture');
+    expect(parsed.script.episodeMeta.title).toBe('[Deep Dive] Gemini 4 & MCP Architecture');
+    // Unused chapter pruned and beats stable-sorted monotonically (c1 then c2)
+    expect(parsed.script.chapters.map((c) => c.chapterId)).toEqual(['c1', 'c2']);
+    expect(parsed.script.beats.map((b) => b.chapterId)).toEqual(['c1', 'c2', 'c2']);
+
+    // Stage 2.5 stateless partial patch omitting episodeMeta, sources, chapters
+    const partialStage25 = JSON.stringify({
+      schemaVersion: '1.0',
+      scenes: base.scenes,
+      beats: base.beats,
+    });
+    const repaired = parseAndValidateSceneScriptResponse(`${partialStage25}\n${SCENESCRIPT_SENTINEL}`, {
+      fallbackMeta: { episodeId: 'dd-25', keyword: 'Stateless Repair' },
+      previousPartial: { sources: base.sources, chapters: base.chapters },
+    });
+    expect(repaired.ok).toBe(true);
+    if (repaired.ok) {
+      expect(repaired.script.episodeMeta.keyword).toBe('Stateless Repair');
+    }
+
+    // extractStage1Dossier uses lastIndexOf when sentinel is echoed in intro
+    const echoedDossier = `注意: 末尾に ${DOSSIER_SENTINEL} を出力します。\n# Technical Dossier: Test\n${'詳細な一次仕様の分析記述。'.repeat(15)}\n${DOSSIER_SENTINEL}`;
+    const body = extractStage1Dossier(echoedDossier);
+    expect(body).toContain('# Technical Dossier: Test');
+    expect(body).not.toContain(DOSSIER_SENTINEL);
+  });
 });

@@ -3436,14 +3436,34 @@ async function runDeepDiveBackgroundJob(opts: {
         }
       );
 
-      let validated = parseAndValidateSceneScriptResponse(stage2Raw);
+      const dossierUrls = Array.from(
+        new Set((dossierMarkdown.match(/https?:\/\/[^\s)>\]"'`]+/gi) || []).map((u) => u.replace(/[.,;]+$/, '')))
+      );
+      const fallbackUrls = [
+        ...seedItems.map((item) => ({ title: item.title, url: item.url })),
+        ...dossierUrls.map((url) => ({ url })),
+      ];
+      const fallbackMeta = {
+        episodeId,
+        keyword: opts.keyword,
+        focusAngle,
+        recordedAt: nowIso,
+        fallbackUrls,
+      };
+
+      let validated = parseAndValidateSceneScriptResponse(stage2Raw, { fallbackMeta });
       if (!validated.ok) {
-        // Stage 2.5: 1-Shot Deterministic Validation Repair
+        // Stage 2.5: 1-Shot Deterministic Validation Repair (preserving Stage 2 partial fields + fallbackMeta)
+        const stage2Partial = validated.partialObj;
         updateDeepDiveProgress(
           `Stage 2.5/3: SceneScript スキーマ不整合 (${validated.issues.length}件) を自動修復中...`,
           62
         );
-        const repairPrompt = buildStage2RepairPrompt(validated.rawJsonText, validated.issues);
+        const repairPrompt = buildStage2RepairPrompt(
+          validated.rawJsonText,
+          validated.issues,
+          fallbackMeta
+        );
         const repairedRaw = await runDeepDiveLlmStage(
           'json',
           repairPrompt,
@@ -3453,7 +3473,10 @@ async function runDeepDiveBackgroundJob(opts: {
             updateDeepDiveProgress(`Stage 2.5/3 スキーマ修復中: ${detail}`, 66);
           }
         );
-        validated = parseAndValidateSceneScriptResponse(repairedRaw);
+        validated = parseAndValidateSceneScriptResponse(repairedRaw, {
+          fallbackMeta,
+          previousPartial: stage2Partial,
+        });
       }
 
       if (!validated.ok) {
