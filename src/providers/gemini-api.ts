@@ -4,7 +4,7 @@ import type {
   ExtensionSettings,
   FeedItem,
 } from '../shared/types';
-import { base64ToUint8Array, ensurePlayableAudioBlob } from '../shared/wav-utils';
+import { base64ToUint8Array, ensurePlayableAudioBlob, mergeAudioBlobs } from '../shared/wav-utils';
 import {
   buildPodcastScriptPrompt,
   parseGeneratedScriptJson,
@@ -15,7 +15,7 @@ const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models
 const RETRYABLE_HTTP_STATUSES = new Set([429, 500, 502, 503, 504]);
 const SCRIPT_TIMEOUT_MS = 90_000;
 const TEXT_TIMEOUT_MS = 60_000;
-const TTS_TIMEOUT_MS = 60_000;
+const TTS_TIMEOUT_MS = 90_000;
 const SCRIPT_FALLBACK_MODEL = 'gemini-2.5-flash';
 
 export interface GeminiRetryOptions {
@@ -336,11 +336,14 @@ async function requestGeminiTtsModel(
         },
       ];
 
-  const payload = {
-    contents,
-    generationConfig: {
-      responseModalities: ['AUDIO'],
-      speechConfig: {
+  const uniqueSpeakers = new Set(chapter.turns.map((t) => t.speaker));
+  const useMultiSpeaker = uniqueSpeakers.size >= 2;
+  const singleSpeakerVoice = uniqueSpeakers.has('HostB') && !uniqueSpeakers.has('HostA')
+    ? settings.hostBVoice || 'Aoede'
+    : settings.hostAVoice || 'Puck';
+
+  const speechConfig = useMultiSpeaker
+    ? {
         multiSpeakerVoiceConfig: {
           speakerVoiceConfigs: [
             {
@@ -361,7 +364,20 @@ async function requestGeminiTtsModel(
             },
           ],
         },
-      },
+      }
+    : {
+        voiceConfig: {
+          prebuiltVoiceConfig: {
+            voiceName: singleSpeakerVoice,
+          },
+        },
+      };
+
+  const payload = {
+    contents,
+    generationConfig: {
+      responseModalities: ['AUDIO'],
+      speechConfig,
     },
   };
 
@@ -400,6 +416,66 @@ async function requestGeminiTtsModel(
   return ensurePlayableAudioBlob(rawBytes, mimeType);
 }
 
+const MAX_GEMINI_TTS_TURNS_PER_CHUNK = 4;
+const MAX_GEMINI_TTS_CHARS_PER_CHUNK = 550;
+
+export function splitChapterTurnsForGeminiTts(chapter: EpisodeChapter): EpisodeChapter[] {
+  const turns = chapter.turns.filter((t) => (t.spokenText || t.text || '').trim().length > 0);
+  if (turns.length === 0) return [];
+  const totalChars = turns.reduce((s, t) => s + (t.spokenText || t.text || '').length, 0);
+  if (turns.length <= MAX_GEMINI_TTS_TURNS_PER_CHUNK && totalChars <= MAX_GEMINI_TTS_CHARS_PER_CHUNK) {
+    return [{ ...chapter, turns }];
+  }
+
+  const chunks: EpisodeChapter[] = [];
+  let current: EpisodeChapter['turns'] = [];
+  let currentChars = 0;
+
+  for (const turn of turns) {
+    const turnLen = (turn.spokenText || turn.text || '').length;
+    if (
+      current.length > 0 &&
+      (current.length >= MAX_GEMINI_TTS_TURNS_PER_CHUNK ||
+        currentChars + turnLen > MAX_GEMINI_TTS_CHARS_PER_CHUNK)
+    ) {
+      chunks.push({ ...chapter, turns: current });
+      current = [];
+      currentChars = 0;
+    }
+    current.push(turn);
+    currentChars += turnLen;
+  }
+  if (current.length > 0) {
+    chunks.push({ ...chapter, turns: current });
+  }
+  return chunks;
+}
+
+async function synthesizeSingleGeminiTtsChunk(
+  apiKey: string,
+  chapterChunk: EpisodeChapter,
+  settings: ExtensionSettings,
+  retryOpts?: Pick<GeminiRetryOptions, 'timeoutMs' | 'maxRetries' | 'baseDelayMs' | 'onProgress'>
+): Promise<{ blob: Blob; durationSec: number; mimeType: string }> {
+  const primaryModel = settings.geminiTtsModel.trim() || 'gemini-3.8-flash-tts';
+  const fallbackModels = ['gemini-3.8-flash-tts', 'gemini-2.5-flash-preview-tts'].filter(
+    (m) => m !== primaryModel
+  );
+
+  let lastError: unknown;
+  for (const candidateModel of [primaryModel, ...fallbackModels]) {
+    try {
+      return await requestGeminiTtsModel(apiKey, candidateModel, chapterChunk, settings, retryOpts);
+    } catch (err) {
+      lastError = err;
+    }
+  }
+
+  throw lastError instanceof Error
+    ? lastError
+    : new Error('Gemini Multi-Speaker TTSの音声合成に失敗しました。');
+}
+
 export async function synthesizeChapterWithGeminiTts(
   chapter: EpisodeChapter,
   settings: ExtensionSettings,
@@ -410,21 +486,37 @@ export async function synthesizeChapterWithGeminiTts(
     throw new Error('Gemini TTS用のAPIキーが設定されていません。');
   }
 
-  const primaryModel = settings.geminiTtsModel.trim() || 'gemini-3.8-flash-tts';
-  const fallbackModels = ['gemini-3.8-flash-tts', 'gemini-2.5-flash-preview-tts'].filter(
-    (m) => m !== primaryModel
-  );
-
-  let lastError: unknown;
-  for (const candidateModel of [primaryModel, ...fallbackModels]) {
-    try {
-      return await requestGeminiTtsModel(apiKey, candidateModel, chapter, settings, retryOpts);
-    } catch (err) {
-      lastError = err;
-    }
+  const chunks = splitChapterTurnsForGeminiTts(chapter);
+  if (chunks.length === 0) {
+    throw new Error('音声合成対象のセリフが空です。');
+  }
+  if (chunks.length === 1) {
+    return synthesizeSingleGeminiTtsChunk(apiKey, chunks[0], settings, retryOpts);
   }
 
-  throw lastError instanceof Error
-    ? lastError
-    : new Error('Gemini Multi-Speaker TTSの音声合成に失敗しました。');
+  const chunkResults: Array<{ blob: Blob; durationSec: number; mimeType: string }> = [];
+  for (let i = 0; i < chunks.length; i++) {
+    if (i > 0) {
+      await new Promise((r) => setTimeout(r, 450));
+    }
+    retryOpts?.onProgress?.(`パート ${i + 1}/${chunks.length} を音声合成中...`);
+    const res = await synthesizeSingleGeminiTtsChunk(apiKey, chunks[i], settings, retryOpts);
+    chunkResults.push(res);
+  }
+
+  const merged = await mergeAudioBlobs(
+    chunkResults.map((r) => ({ blob: r.blob, mimeType: r.mimeType }))
+  );
+  const totalDurationSec =
+    Math.round(
+      (chunkResults.reduce((s, r) => s + r.durationSec, 0) +
+        Math.max(0, chunkResults.length - 1) * 0.6) *
+        10
+    ) / 10;
+
+  return {
+    blob: merged.blob,
+    durationSec: Math.max(1, totalDurationSec),
+    mimeType: merged.mimeType,
+  };
 }

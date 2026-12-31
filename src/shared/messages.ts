@@ -139,6 +139,7 @@ export type RuntimeRequest =
       episodeId: string;
       sceneScript: unknown;
     }
+  | { type: 'SYNTHESIZE_DEEP_DIVE_AUDIO'; episodeId: string }
   | { type: 'GET_DEEP_DIVE_JOB_STATUS' };
 
 export interface PendingPublishJob {

@@ -1,3 +1,4 @@
+import { splitChapterTurnsForGeminiTts } from '../src/providers/gemini-api';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -337,5 +338,30 @@ describe('Deep Dive Video Studio — SceneScript schema, 2-stage prompts & rams-
     const body = extractStage1Dossier(echoedDossier);
     expect(body).toContain('# Technical Dossier: Test');
     expect(body).not.toContain(DOSSIER_SENTINEL);
+  });
+});
+
+describe('Gemini TTS chapter chunking for Deep Dive', () => {
+  it('splits long Deep Dive chapters (>4 turns or >550 chars) into balanced sub-chunks', () => {
+    const longChapter = {
+      id: 'ch01',
+      index: 0,
+      title: 'pstack と eBPF の内部構造',
+      summary: 'test',
+      sourceItems: [],
+      durationSec: 120,
+      hasAudioBlob: false,
+      turns: Array.from({ length: 7 }, (_, i) => ({
+        id: `b${i + 1}`,
+        speaker: (i % 2 === 0 ? 'HostA' : 'HostB') as 'HostA' | 'HostB',
+        speakerName: i % 2 === 0 ? 'カイ' : 'ミオ',
+        text: `字幕${i + 1}`,
+        spokenText: 'これは長尺Deep Dive解説チャプターのテスト発話です。'.repeat(6),
+      })),
+    };
+    const chunks = splitChapterTurnsForGeminiTts(longChapter);
+    expect(chunks.length).toBeGreaterThanOrEqual(2);
+    expect(chunks.every((c) => c.turns.length <= 4)).toBe(true);
+    expect(chunks.reduce((s, c) => s + c.turns.length, 0)).toBe(7);
   });
 });

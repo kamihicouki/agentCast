@@ -248,7 +248,15 @@ function DeepDiveStudio() {
         setGenProgress(null);
         const epId = typeof msg.episodeId === 'string' ? msg.episodeId : undefined;
         void refreshAll(epId);
-        showToast('Deep Dive 解説動画の生成が完了しました');
+        const warnings = Array.isArray(msg.warnings)
+          ? msg.warnings.filter((w): w is string => typeof w === 'string' && w.trim().length > 0)
+          : [];
+        if (warnings.length > 0) {
+          setErrorMsg(`音声合成で一部エラーが発生しました（MP4が無音になる場合があります）: ${warnings[0]}`);
+          showToast('完了しましたが音声合成に一部エラーがあります');
+        } else {
+          showToast('Deep Dive 解説動画の処理が完了しました');
+        }
       } else if (msg?.type === 'DEEP_DIVE_ERROR' && typeof msg.message === 'string') {
         setIsGenerating(false);
         setGenMessage('');
@@ -772,6 +780,28 @@ function DeepDiveStudio() {
     showToast('SceneScript JSON を検証して反映しました');
   };
 
+  const handleSynthesizeAudio = async () => {
+    if (!selectedEpisode || isGenerating || isExporting) return;
+    setErrorMsg('');
+    setIsGenerating(true);
+    setGenMessage('TTS音声合成を開始しています...');
+    setGenProgress(5);
+    try {
+      const res = (await chrome.runtime.sendMessage({
+        type: 'SYNTHESIZE_DEEP_DIVE_AUDIO',
+        episodeId: selectedEpisode.id,
+      } satisfies RuntimeRequest)) as { ok?: boolean; error?: string };
+      if (!res?.ok) {
+        throw new Error(res?.error || 'TTS音声合成の開始に失敗しました');
+      }
+    } catch (err) {
+      setIsGenerating(false);
+      setGenMessage('');
+      setGenProgress(null);
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const handleExportMp4 = async () => {
     if (!selectedEpisode || !hydratedBundle || isExporting) return;
     setErrorMsg('');
@@ -794,7 +824,13 @@ function DeepDiveStudio() {
       a.download = out.fileName;
       a.click();
       window.setTimeout(() => URL.revokeObjectURL(url), 5000);
-      showToast(`MP4解説動画を書き出しました (${out.fileName})`);
+      if (audioRecords.length === 0) {
+        showToast(
+          `無音MP4を書き出しました (${out.fileName}) — 音声入りにするには「TTS音声を合成」を実行してください`
+        );
+      } else {
+        showToast(`音声入りMP4を書き出しました (${out.fileName})`);
+      }
     } catch (err) {
       setErrorMsg(`MP4書き出しエラー: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
@@ -1214,6 +1250,17 @@ function DeepDiveStudio() {
                       onClick={() => setForceQuoteFallback((v) => !v)}
                     >
                       Quote Fallback
+                    </button>
+                    <button
+                      type="button"
+                      className={`dd-btn ${audioRecords.length === 0 ? 'dd-btn-primary' : ''}`}
+                      disabled={isGenerating || isExporting}
+                      onClick={() => void handleSynthesizeAudio()}
+                      title="設定中のクラウドTTS (Gemini / OpenAI) で全チャプターの音声を合成し、MP4に埋め込み可能にします"
+                    >
+                      {audioRecords.length > 0
+                        ? `TTS音声: ${audioRecords.length}/${selectedEpisode.chapters.length} (再合成)`
+                        : `TTS音声を合成 (0/${selectedEpisode.chapters.length})`}
                     </button>
                     {audioRecords.length === 0 && (
                       <button
