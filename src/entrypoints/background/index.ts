@@ -38,6 +38,11 @@ import type {
   PublishPipelineStatus,
   RuntimeRequest,
 } from '../../shared/messages';
+import {
+  isFatalPaidApiError,
+  MAX_PAID_CALLS_PER_JOB,
+  withPaidApiJobBudget,
+} from '../../shared/api-budget-guard';
 import { DATA_CONSENT_KEY, DATA_CONSENT_REQUIRED, hasDataConsent, requireDataConsent } from '../../shared/data-consent';
 import { canReadPage, matchesPassiveSite, toOriginPattern } from '../../shared/permissions';
 import {
@@ -1217,6 +1222,7 @@ async function generateEpisodeFromItems(
   broadcastEvent({ type: 'EPISODES_UPDATED', episodeId });
 
   try {
+    return await withPaidApiJobBudget('podcast-generate', MAX_PAID_CALLS_PER_JOB, async () => {
     let generated: { title: string; subtitle: string; chapters: PodcastEpisode['chapters'] };
 
     await requireDataConsent();
@@ -1263,9 +1269,13 @@ async function generateEpisodeFromItems(
       let autoPlayTriggered = false;
       let totalTtsElapsedSec = 0;
       let completedTtsChapters = 0;
+      let consecutiveTtsFailures = 0;
 
       for (let i = 0; i < episodeWithScript.chapters.length; i++) {
         await requireDataConsent();
+        if (i > 0) {
+          await sleep(600);
+        }
         const ch = episodeWithScript.chapters[i];
         const avgSec =
           completedTtsChapters > 0
@@ -1299,6 +1309,7 @@ async function generateEpisodeFromItems(
 
           totalTtsElapsedSec += Math.max(1, (Date.now() - chStart) / 1000);
           completedTtsChapters++;
+          consecutiveTtsFailures = 0;
 
           await db.chapterAudio.put({
             chapterKey: makeChapterKey(episodeId, i),
@@ -1329,7 +1340,14 @@ async function generateEpisodeFromItems(
             await playEpisodeInOffscreen(episodeWithScript, 0, settings.playbackRate);
           }
         } catch (ttsErr) {
+          consecutiveTtsFailures += 1;
           console.warn(`[agentCast] Chapter ${i} TTS fallback to Web Speech:`, ttsErr);
+          if (isFatalPaidApiError(ttsErr) || consecutiveTtsFailures >= 2) {
+            console.warn(
+              `[agentCast Billing Guard] Halting remaining podcast TTS chapters at Ch.${i + 1} to protect API quota/billing.`
+            );
+            break;
+          }
         }
       }
 
@@ -1352,6 +1370,7 @@ async function generateEpisodeFromItems(
       console.warn('[agentCast] Auto-publish after generate failed:', err);
     });
     return episodeWithScript;
+    });
   } catch (err) {
     // Delete empty placeholder so "番組台本を構成中..." zombies never pile up in the episode picker
     await deleteEpisodeById(episodeId);
@@ -1439,10 +1458,15 @@ async function resynthesizeEpisodeAudio(options: {
     let successCount = 0;
     let firstError: string | null = null;
     let autoPlayTriggered = false;
+    let consecutiveTtsFailures = 0;
     const overwrittenIndices = new Set<number>();
 
+    await withPaidApiJobBudget('podcast-resynthesize', MAX_PAID_CALLS_PER_JOB, async () => {
     for (let i = 0; i < workingEpisode.chapters.length; i++) {
       await requireDataConsent();
+      if (i > 0) {
+        await sleep(600);
+      }
       const ch = workingEpisode.chapters[i];
       const progressText = `${labels.ttsEngineLabel} でチャプター ${i + 1}/${workingEpisode.chapters.length}「${ch.title.slice(0, 20)}」を再合成中...`;
       workingEpisode.statusDetail = progressText;
@@ -1481,18 +1505,25 @@ async function resynthesizeEpisodeAudio(options: {
         await db.episodes.put({ ...workingEpisode });
         broadcastEvent({ type: 'EPISODES_UPDATED', episodeId: targetEpisodeId });
         successCount += 1;
+        consecutiveTtsFailures = 0;
 
         if (i === 0 && !autoPlayTriggered && !latestPlaybackState.isPlaying) {
           autoPlayTriggered = true;
           await playEpisodeInOffscreen(workingEpisode, 0, effectiveSettings.playbackRate);
         }
       } catch (ttsErr) {
+        consecutiveTtsFailures += 1;
         const msg = ttsErr instanceof Error ? ttsErr.message : String(ttsErr);
         if (!firstError) firstError = msg;
         warnings.push(`Ch.${i + 1}: ${msg}`);
         console.warn(`[agentCast] Resynthesize chapter ${i} failed:`, ttsErr);
+        if (isFatalPaidApiError(ttsErr) || consecutiveTtsFailures >= 2) {
+          warnings.push('課金・クォータ保護のため、残りのチャプターのAPI呼び出しを自動停止しました。');
+          break;
+        }
       }
     }
+    });
 
     if (successCount === 0) {
       if (mode === 'duplicate') {
@@ -1596,30 +1627,33 @@ async function ingestRadarCandidates(): Promise<FeedItem[]> {
 function buildDigestLlmRunner(settings: ExtensionSettings): DigestLlmRunner | null {
   const hasGemini = Boolean(settings.geminiApiKey.trim());
   const hasOpenAI = Boolean(settings.openaiApiKey.trim());
-  const gemini: DigestLlmRunner = async (prompt, opts) => {
-    await requireDataConsent();
-    return generateTextWithGemini(
-      prompt,
-      settings,
-      opts.useVideoInput && opts.videoUrl ? [{ fileData: { fileUri: opts.videoUrl } }] : []
-    );
-  };
-  const openai: DigestLlmRunner = async (prompt) => {
-    await requireDataConsent();
-    return generateTextWithOpenAI(prompt, settings);
-  };
 
-  if (settings.aiMode === 'gemini_api' && hasGemini) return gemini;
-  if (settings.aiMode === 'openai_api' && hasOpenAI) return openai;
-  if (settings.aiMode === 'web_chatgpt' || settings.aiMode === 'web_gemini') {
-    if (hasGemini) return gemini; // API is faster than driving a web tab per video
-    if (__AGENTCAST_TARGET__ === 'main') {
-      const provider = settings.aiMode === 'web_chatgpt' ? 'chatgpt' : 'gemini';
-      return (prompt) => runPromptViaWebSession(provider, prompt);
-    }
+  // Strictly obey aiMode: NEVER silently use a TTS-only Gemini/OpenAI API key for paid LLM/video calls
+  // when the user configured Web Session mode (web_gemini / web_chatgpt).
+  if (settings.aiMode === 'gemini_api') {
+    if (!hasGemini) return null;
+    return async (prompt, opts) => {
+      await requireDataConsent();
+      return generateTextWithGemini(
+        prompt,
+        settings,
+        opts.useVideoInput && opts.videoUrl ? [{ fileData: { fileUri: opts.videoUrl } }] : []
+      );
+    };
   }
-  if (hasGemini) return gemini;
-  if (hasOpenAI) return openai;
+
+  if (settings.aiMode === 'openai_api') {
+    if (!hasOpenAI) return null;
+    return async (prompt) => {
+      await requireDataConsent();
+      return generateTextWithOpenAI(prompt, settings);
+    };
+  }
+
+  if (__AGENTCAST_TARGET__ === 'main') {
+    const provider = settings.aiMode === 'web_chatgpt' ? 'chatgpt' : 'gemini';
+    return (prompt) => runPromptViaWebSession(provider, prompt);
+  }
   return null;
 }
 
@@ -1644,14 +1678,16 @@ function startVideoDigest(videoUrl: string, force = false): string {
       if (DATA_CONSENT_REQUIRED && !(await canReadPage('https://www.youtube.com/'))) {
         throw new Error('YouTube へのアクセスを許可してください。');
       }
-      const digest = await summarizeYouTubeVideo(
-        videoUrl,
-        settings,
-        buildDigestLlmRunner(settings),
-        (message) => {
-          digestInProgress.set(videoId, message);
-          broadcastEvent({ type: 'VIDEO_DIGEST_PROGRESS', videoId, message });
-        }
+      const digest = await withPaidApiJobBudget('video-digest', 2, () =>
+        summarizeYouTubeVideo(
+          videoUrl,
+          settings,
+          buildDigestLlmRunner(settings),
+          (message) => {
+            digestInProgress.set(videoId, message);
+            broadcastEvent({ type: 'VIDEO_DIGEST_PROGRESS', videoId, message });
+          }
+        )
       );
       await db.videoDigests.put(digest);
       broadcastEvent({ type: 'VIDEO_DIGEST_UPDATED', videoId });
@@ -3605,7 +3641,9 @@ async function synthesizeDeepDiveChaptersAudio(opts: {
   const measuredChapterDurations: Record<string, number> = {};
   const ttsWarnings: string[] = [];
   let synthesizedCount = 0;
+  let consecutiveTtsFailures = 0;
 
+  await withPaidApiJobBudget('deep-dive-tts', MAX_PAID_CALLS_PER_JOB, async () => {
   for (let i = 0; i < workingEpisode.chapters.length; i++) {
     await requireDataConsent();
     if (i > 0) {
@@ -3651,15 +3689,22 @@ async function synthesizeDeepDiveChaptersAudio(opts: {
         hasAudioBlob: true,
       };
       synthesizedCount++;
+      consecutiveTtsFailures = 0;
       workingEpisode.updatedAt = new Date().toISOString();
       await db.episodes.put({ ...workingEpisode });
       broadcastEvent({ type: 'DEEP_DIVE_UPDATED', episodeId });
     } catch (ttsErr) {
+      consecutiveTtsFailures += 1;
       const reason = ttsErr instanceof Error ? ttsErr.message : String(ttsErr);
       console.warn(`[agentCast Deep Dive] Chapter ${i} TTS failed:`, ttsErr);
       ttsWarnings.push(`Ch${i + 1}: ${reason}`);
+      if (isFatalPaidApiError(ttsErr) || consecutiveTtsFailures >= 2) {
+        ttsWarnings.push('課金・クォータ保護のため、残りのチャプターのAPI呼び出しを自動停止しました。');
+        break;
+      }
     }
   }
+  });
 
   return { measuredChapterDurations, synthesizedCount, ttsWarnings };
 }

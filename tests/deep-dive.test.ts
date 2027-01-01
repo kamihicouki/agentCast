@@ -342,26 +342,38 @@ describe('Deep Dive Video Studio — SceneScript schema, 2-stage prompts & rams-
 });
 
 describe('Gemini TTS chapter chunking for Deep Dive', () => {
-  it('splits long Deep Dive chapters (>4 turns or >550 chars) into balanced sub-chunks', () => {
-    const longChapter = {
+  it('keeps normal chapters as 1 single request and caps huge chapters (>2200 chars) to at most 3 chunks', () => {
+    const normalChapter = {
       id: 'ch01',
       index: 0,
-      title: 'pstack と eBPF の内部構造',
+      title: '通常チャプター',
       summary: 'test',
       sourceItems: [],
       durationSec: 120,
       hasAudioBlob: false,
-      turns: Array.from({ length: 7 }, (_, i) => ({
+      turns: Array.from({ length: 10 }, (_, i) => ({
         id: `b${i + 1}`,
         speaker: (i % 2 === 0 ? 'HostA' : 'HostB') as 'HostA' | 'HostB',
         speakerName: i % 2 === 0 ? 'カイ' : 'ミオ',
         text: `字幕${i + 1}`,
-        spokenText: 'これは長尺Deep Dive解説チャプターのテスト発話です。'.repeat(6),
+        spokenText: '通常のポッドキャスト発話テキストです。'.repeat(4),
       })),
     };
-    const chunks = splitChapterTurnsForGeminiTts(longChapter);
+    expect(splitChapterTurnsForGeminiTts(normalChapter)).toHaveLength(1);
+
+    const hugeChapter = {
+      ...normalChapter,
+      turns: Array.from({ length: 24 }, (_, i) => ({
+        id: `h${i + 1}`,
+        speaker: (i % 2 === 0 ? 'HostA' : 'HostB') as 'HostA' | 'HostB',
+        speakerName: i % 2 === 0 ? 'カイ' : 'ミオ',
+        text: `字幕${i + 1}`,
+        spokenText: 'これは非常に長いDeep Dive解説チャプターのテスト発話です。'.repeat(10),
+      })),
+    };
+    const chunks = splitChapterTurnsForGeminiTts(hugeChapter);
     expect(chunks.length).toBeGreaterThanOrEqual(2);
-    expect(chunks.every((c) => c.turns.length <= 4)).toBe(true);
-    expect(chunks.reduce((s, c) => s + c.turns.length, 0)).toBe(7);
+    expect(chunks.length).toBeLessThanOrEqual(3);
+    expect(chunks.reduce((s, c) => s + c.turns.length, 0)).toBe(24);
   });
 });
