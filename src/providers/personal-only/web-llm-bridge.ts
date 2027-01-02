@@ -14,8 +14,10 @@ export const AGENTCAST_NOTEBOOK_NAME = 'agentcast';
 export interface WebSessionPromptOptions {
   /** When provider is 'gemini', ensure this notebook exists and add the generated chat to it. */
   notebookName?: string;
-  /** When true, fast-completion requires podcast script keys ("chapters"/"turns") in the JSON. */
+  /** When true, fast-completion requires podcast/video script keys ("chapters"/"turns" or "scenes"/"beats"). */
   requireScriptKeys?: boolean;
+  /** Optional end-of-output sentinel token (e.g. <<<END_TECHNICAL_DOSSIER>>>) required for fast completion. */
+  requiredSentinel?: string;
   /** Optional progress callback invoked from the Service Worker polling loop. */
   onProgress?: (detail: string) => void;
 }
@@ -47,6 +49,8 @@ export interface WebSessionPollState {
   hasModelResponse?: boolean;
   /** True when the tab URL has navigated to a specific chat thread (/app/<id> or /c/<id>). */
   hasChatPath?: boolean;
+  /** Length of unsent text remaining in the composer input, used to detect unsubmitted drafts. */
+  composerDraftLength?: number;
   /** Compact diagnostic snapshot for actionable timeout error messages. */
   debugInfo?: string;
 }
@@ -87,6 +91,12 @@ export function isAgentCastScriptText(text: string): boolean {
   ) {
     return true;
   }
+  if (
+    text.includes('agentCast Deep Dive') ||
+    (text.includes('"scenes"') && text.includes('"beats"') && text.includes('"schemaVersion"'))
+  ) {
+    return true;
+  }
   return (
     text.includes('"chapters"') &&
     text.includes('"turns"') &&
@@ -96,7 +106,7 @@ export function isAgentCastScriptText(text: string): boolean {
 
 export function extractGeminiChatIdFromUrl(url?: string): string {
   if (!url) return '';
-  const m = url.match(/\/app\/([a-zA-Z0-9_-]+)/);
+  const m = url.match(/\/(?:u\/\d+\/)?(?:app|c)\/([a-zA-Z0-9_-]+)/);
   return m?.[1] || '';
 }
 
@@ -119,314 +129,642 @@ export async function runDomSubmitPromptInWebSession(
   promptText: string
 ): Promise<WebSessionSubmitResult> {
   try {
-  const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
-  const isJsdom = typeof navigator !== 'undefined' && /jsdom/i.test(navigator.userAgent || '');
-  const d = (ms: number) => (isJsdom ? Math.min(ms, 15) : ms);
-  const providerName = provider === 'chatgpt' ? 'ChatGPT' : 'Gemini';
+    const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    const isJsdom = typeof navigator !== 'undefined' && /jsdom/i.test(navigator.userAgent || '');
+    const d = (ms: number) => (isJsdom ? Math.min(ms, 15) : ms);
+    const providerName = provider === 'chatgpt' ? 'ChatGPT' : 'Gemini';
 
-  const isVisible = (el: Element | null): el is HTMLElement => {
-    if (!(el instanceof HTMLElement)) return false;
-    if (el.getAttribute('aria-hidden') === 'true') return false;
-    const style = window.getComputedStyle(el);
-    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
-      return false;
-    }
-    if (!isJsdom) {
-      const rect = el.getBoundingClientRect();
-      if (rect.width === 0 && rect.height === 0) return false;
-    }
-    return true;
-  };
+    const submitNonChatSelector =
+      'bard-sidenav, side-navigation-content, [data-test-id="side-nav-container"], nav, aside, header, .cdk-overlay-container, .cdk-overlay-pane, [role="dialog"], [role="alertdialog"], [role="alert"], [role="status"], [role="menu"], snack-bar-container, simple-snack-bar, mat-snack-bar-container, [data-test-id*="notification"], [data-test-id*="toast"], [data-test-id*="banner"], [data-test-id*="background-task"], [data-test-id*="confirmation"]';
 
-  // Detect sign-in state
-  const href = window.location.href.toLowerCase();
-  if (
-    href.includes('/auth/login') ||
-    href.includes('accounts.google.com') ||
-    document.querySelector('a[href*="/auth/login"], button[data-testid="login-button"]')
-  ) {
-    return {
-      ok: false,
-      error: `${providerName} にブラウザでログインしてから再実行してください。`,
-      initialCount: 0,
-      initialLastText: '',
-    };
-  }
-
-  // Wait up to 10s for composer input to mount
-  const inputSelectors =
-    provider === 'chatgpt'
-      ? ['#prompt-textarea', 'div[contenteditable="true"][id="prompt-textarea"]', 'textarea']
-      : [
-          '.ql-editor[contenteditable="true"]',
-          'rich-textarea div[contenteditable="true"]',
-          'div[contenteditable="true"][role="textbox"]',
-          'textarea',
-        ];
-
-  let composer: HTMLElement | null = null;
-  for (let i = 0; i < 25; i++) {
-    let fallbackHidden: HTMLElement | null = null;
-    for (const sel of inputSelectors) {
-      const els = Array.from(document.querySelectorAll<HTMLElement>(sel));
-      for (const el of els) {
-        if (isVisible(el)) {
-          composer = el;
-          break;
+    // Cooperate with Gemini Gravity / gemini-permissions page-bridge.js (v4.19.8+ / v4.21+) so background
+    // /app tabs keep requestAnimationFrame, ResizeObserver, IntersectionObserver & Angular Zone.js alive.
+    const emitGeminiBackgroundWakeup = () => {
+      if (provider !== 'gemini') return;
+      try {
+        document.documentElement?.setAttribute('data-gemini-gravity-active', 'true');
+        document.documentElement?.setAttribute('data-gemini-permissions-active', 'true');
+        if (typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+          window.dispatchEvent(new CustomEvent('gemini-gravity:wakeup'));
+          window.dispatchEvent(new CustomEvent('gemini-permissions:wakeup'));
         }
-        if (!fallbackHidden) fallbackHidden = el;
+      } catch {
+        // Ignore
       }
-      if (composer) break;
-    }
-    if (!composer && fallbackHidden && i >= 4) {
-      composer = fallbackHidden;
-    }
-    if (composer) break;
-    await wait(d(400));
-  }
-
-  if (!composer) {
-    return {
-      ok: false,
-      error: `${providerName} の入力欄が見つかりませんでした（ログイン状態をご確認ください）。`,
-      initialCount: 0,
-      initialLastText: '',
     };
-  }
+    emitGeminiBackgroundWakeup();
 
-  const containerSelector =
-    provider === 'chatgpt'
-      ? '[data-message-author-role="assistant"]'
-      : 'model-response, message-content, .model-response-text';
-  const userTurnSelector =
-    provider === 'chatgpt'
-      ? '[data-message-author-role="user"]'
-      : 'user-query, .query-text, [data-test-id*="user-query"]';
-
-  const submitNonChatSelector =
-    'bard-sidenav, side-navigation-content, [data-test-id="side-nav-container"], nav, aside, header, .cdk-overlay-container, .cdk-overlay-pane, [role="dialog"], [role="alertdialog"], [role="alert"], [role="status"], [role="menu"], snack-bar-container, simple-snack-bar, mat-snack-bar-container, [data-test-id*="notification"], [data-test-id*="toast"], [data-test-id*="banner"], [data-test-id*="background-task"], [data-test-id*="confirmation"]';
-  const submitChatRoot: ParentNode =
-    provider === 'gemini'
-      ? document.querySelector('main, chat-window, #chat-history, infinite-scroller.chat-history') || document
-      : document;
-  const existingNodes = Array.from(submitChatRoot.querySelectorAll<HTMLElement>(containerSelector)).filter(
-    (el) => provider !== 'gemini' || !el.closest(submitNonChatSelector)
-  );
-  const initialCount = existingNodes.length;
-  const initialLastText =
-    existingNodes.length > 0
-      ? (existingNodes[existingNodes.length - 1]?.textContent || '').trim().slice(0, 400)
-      : '';
-  const initialUserCount = document.querySelectorAll(userTurnSelector).length;
-  const initialUrl = window.location.href;
-
-  const getComposerLength = (el: HTMLElement): number => {
-    if (el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement) {
-      return el.value.trim().length;
-    }
-    return (el.textContent || '').trim().length;
-  };
-
-  const setComposerText = (el: HTMLElement, text: string) => {
-    el.focus();
-    if (el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement) {
-      const proto =
-        el instanceof HTMLTextAreaElement
-          ? HTMLTextAreaElement.prototype
-          : HTMLInputElement.prototype;
-      const nativeSetter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-      if (nativeSetter) {
-        nativeSetter.call(el, text);
-      } else {
-        el.value = text;
+    const isTrulyForegroundFocused = (): boolean => {
+      if (isJsdom) return false;
+      if (document.visibilityState !== 'visible') return false;
+      if (document.documentElement?.hasAttribute('data-gg-core-bridge')) {
+        if (typeof document.hasFocus === 'function' && !document.hasFocus()) return false;
       }
-      el.dispatchEvent(new Event('input', { bubbles: true }));
-      el.dispatchEvent(new Event('change', { bubbles: true }));
-      return;
-    }
+      return true;
+    };
 
-    // Contenteditable (Quill / ProseMirror / Angular rich-textarea):
-    // Do NOT use execCommand('insertText') with multi-line prompts on Gemini/Quill because newlines can trigger
-    // Enter-to-send after line 1. Build Trusted-Types-safe <p> nodes per line via replaceChildren() so Quill's
-    // MutationObserver ingests the full prompt cleanly without premature submission.
-    const lines = text.split(/\r?\n/);
-    const frag = document.createDocumentFragment();
-    for (const line of lines) {
-      const p = document.createElement('p');
-      if (line.length === 0) {
-        p.appendChild(document.createElement('br'));
-      } else {
-        p.textContent = line;
+    const isVisible = (el: Element | null): el is HTMLElement => {
+      if (!(el instanceof HTMLElement) || el.isConnected === false) return false;
+      if (el.getAttribute('aria-hidden') === 'true') return false;
+      if (el.classList.contains('hidden') || el.classList.contains('ng-hide')) return false;
+      if (el.closest('[hidden], [inert], [aria-hidden="true"], .hidden, .ng-hide')) return false;
+      const style = window.getComputedStyle(el);
+      if (
+        style.display === 'none' ||
+        style.visibility === 'hidden' ||
+        style.visibility === 'collapse' ||
+        Number.parseFloat(style.opacity || '1') <= 0.05
+      ) {
+        return false;
       }
-      frag.appendChild(p);
-    }
-    if (typeof el.replaceChildren === 'function') {
-      el.replaceChildren(frag);
-    } else {
-      el.textContent = '';
-      el.appendChild(frag);
+      if (isTrulyForegroundFocused()) {
+        const rect = el.getBoundingClientRect();
+        if (rect.width === 0 && rect.height === 0) return false;
+      }
+      return true;
+    };
+
+    const isStopNodeStrictlyVisible = (el: Element | null): el is HTMLElement => {
+      if (!isVisible(el)) return false;
+      if ((el as HTMLButtonElement).disabled === true || el.matches?.(':disabled')) return false;
+      if (el.getAttribute('aria-disabled') === 'true') return false;
+      if (el.closest(`[aria-disabled="true"], ${submitNonChatSelector}`)) return false;
+      if (
+        isTrulyForegroundFocused() &&
+        typeof (el as HTMLElement & { checkVisibility?: (opts?: Record<string, boolean>) => boolean })
+          .checkVisibility === 'function'
+      ) {
+        const ok = (
+          el as HTMLElement & { checkVisibility: (opts?: Record<string, boolean>) => boolean }
+        ).checkVisibility({ visibilityProperty: true, opacityProperty: true });
+        if (!ok) return false;
+      }
+      return true;
+    };
+
+    const getButtonCombinedLabel = (btn: Element): string => {
+      const aria = String(btn.getAttribute('aria-label') || '').trim();
+      const tooltip = String(
+        btn.getAttribute('mattooltip') || btn.getAttribute('title') || ''
+      ).trim();
+      return `${aria} ${tooltip}`.trim();
+    };
+
+    const isNonStopActionLabel = (btn: Element): boolean => {
+      const combined = getButtonCombinedLabel(btn);
+      return /(?:送信|send|submit|音声|マイク|microphone|\bmic\b|voice|live)/i.test(combined);
+    };
+
+    const isStopButtonState = (btn: Element | null): boolean => {
+      if (!btn) return false;
+      if (isNonStopActionLabel(btn)) return false;
+      const combined = getButtonCombinedLabel(btn);
+      if (
+        /(?:回答を停止|生成を停止|ストリーミングを停止|stop\s*(?:response|generating|streaming)|^停止$|^stop$)/i.test(
+          combined
+        )
+      ) {
+        return true;
+      }
+      if (btn.classList.contains('stop-button') || btn.classList.contains('stop')) return true;
+      if (btn.matches?.('button.stop-button, button.send-button.stop, button.stop')) return true;
+      return false;
+    };
+
+    const isMicOrVoiceButtonState = (btn: Element | null): boolean => {
+      if (!btn) return false;
+      const combined = getButtonCombinedLabel(btn);
+      if (
+        /(?:音声|マイク|microphone|\bmic\b|voice|live)/i.test(combined) &&
+        !/(?:送信|send|submit)/i.test(combined)
+      ) {
+        return true;
+      }
+      const iconEl = btn.querySelector('mat-icon[fonticon], mat-icon, .mat-icon, .google-symbols');
+      const iconName = String(
+        iconEl?.getAttribute('fonticon') || iconEl?.textContent || ''
+      )
+        .trim()
+        .toLowerCase();
+      if (/^(?:mic|mic_none|keyboard_voice|graphic_eq|hearing|speech_to_text)$/.test(iconName)) {
+        return true;
+      }
+      return false;
+    };
+
+    const isButtonDisabled = (btn: HTMLButtonElement | null): boolean => {
+      if (!btn) return true;
+      if (btn.disabled === true || btn.matches?.(':disabled')) return true;
+      if (String(btn.getAttribute('aria-disabled') || '').toLowerCase() === 'true') return true;
+      if (
+        btn.classList.contains('disabled') ||
+        btn.classList.contains('mat-mdc-button-disabled') ||
+        Boolean(btn.closest('[aria-disabled="true"], .send-button-container.disabled, .disabled'))
+      ) {
+        return true;
+      }
+      return false;
+    };
+
+    // Detect sign-in state
+    const href = window.location.href.toLowerCase();
+    if (
+      href.includes('/auth/login') ||
+      href.includes('accounts.google.com') ||
+      document.querySelector('a[href*="/auth/login"], button[data-testid="login-button"]')
+    ) {
+      return {
+        ok: false,
+        error: `${providerName} にブラウザでログインしてから再実行してください。`,
+        initialCount: 0,
+        initialLastText: '',
+      };
     }
 
-    try {
-      el.dispatchEvent(
-        new InputEvent('input', { bubbles: true, inputType: 'insertFromPaste', data: null })
-      );
-    } catch {
-      el.dispatchEvent(new Event('input', { bubbles: true }));
-    }
-    el.dispatchEvent(new Event('change', { bubbles: true }));
-  };
-
-  const findEnabledSendButton = (): HTMLButtonElement | null => {
-    const sendSelectors =
+    // Wait up to 10s for composer input to mount
+    const inputSelectors =
       provider === 'chatgpt'
-        ? [
-            'button[data-testid="send-button"]',
-            'button[aria-label*="Send" i]',
-            'button[aria-label*="送信"]',
-          ]
+        ? ['#prompt-textarea', 'div[contenteditable="true"][id="prompt-textarea"]', 'textarea']
         : [
-            'button.send-button',
-            'button[aria-label*="プロンプトを送信"]',
-            'button[aria-label*="Send message" i]',
-            'button[aria-label*="Send" i]',
-            'button[aria-label*="送信"]',
-            'button[mattooltip*="送信"]',
-            'button[data-test-id*="send"]',
-            'button.submit',
+            'rich-textarea .ql-editor[contenteditable="true"]',
+            '.ql-editor[contenteditable="true"]',
+            'rich-textarea div[contenteditable="true"]',
+            'div[contenteditable="true"][role="textbox"]',
+            'textarea',
           ];
 
-    const isEnabledBtn = (btn: HTMLButtonElement): boolean => {
-      if (btn.disabled) return false;
-      if (btn.getAttribute('aria-disabled') === 'true') return false;
-      if (btn.classList.contains('disabled')) return false;
-      return isVisible(btn);
+    let composer: HTMLElement | null = null;
+    for (let i = 0; i < 25; i++) {
+      let fallbackHidden: HTMLElement | null = null;
+      for (const sel of inputSelectors) {
+        const els = Array.from(document.querySelectorAll<HTMLElement>(sel)).filter(
+          (el) => provider !== 'gemini' || !el.closest(submitNonChatSelector)
+        );
+        for (const el of els) {
+          if (isVisible(el)) {
+            composer = el;
+            break;
+          }
+          if (!fallbackHidden) fallbackHidden = el;
+        }
+        if (composer) break;
+      }
+      if (!composer && fallbackHidden && i >= 4) {
+        composer = fallbackHidden;
+      }
+      if (composer) break;
+      await wait(d(400));
+    }
+
+    if (!composer) {
+      return {
+        ok: false,
+        error: `${providerName} の入力欄が見つかりませんでした（ログイン状態をご確認ください）。`,
+        initialCount: 0,
+        initialLastText: '',
+      };
+    }
+
+    const containerSelector =
+      provider === 'chatgpt'
+        ? '[data-message-author-role="assistant"]'
+        : 'model-response, message-content, .model-response-text';
+    const userTurnSelector =
+      provider === 'chatgpt'
+        ? '[data-message-author-role="user"]'
+        : 'user-query, .query-text, [data-test-id*="user-query"]';
+
+    const submitChatRoot: ParentNode =
+      provider === 'gemini'
+        ? document.querySelector('main, chat-window, #chat-history, infinite-scroller.chat-history') ||
+          document
+        : document;
+    const existingNodes = Array.from(
+      submitChatRoot.querySelectorAll<HTMLElement>(containerSelector)
+    ).filter((el) => provider !== 'gemini' || !el.closest(submitNonChatSelector));
+    const initialCount = existingNodes.length;
+    const initialLastText =
+      existingNodes.length > 0
+        ? (existingNodes[existingNodes.length - 1]?.textContent || '').trim().slice(0, 400)
+        : '';
+    const initialUserCount = document.querySelectorAll(userTurnSelector).length;
+    const initialUrl = window.location.href;
+
+    const getComposerLength = (el: HTMLElement): number => {
+      if (el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement) {
+        return el.value.replace(/\u200B/g, '').trim().length;
+      }
+      return (el.textContent || '').replace(/\u200B/g, '').trim().length;
     };
 
-    for (const sel of sendSelectors) {
-      const btns = Array.from(document.querySelectorAll<HTMLButtonElement>(sel));
-      for (const btn of btns) {
-        if (isEnabledBtn(btn)) return btn;
+    const placeCaretAtEnd = (el: HTMLElement) => {
+      try {
+        if (
+          typeof window.getSelection === 'function' &&
+          typeof document.createRange === 'function'
+        ) {
+          const sel = window.getSelection();
+          const range = document.createRange();
+          range.selectNodeContents(el);
+          range.collapse(false);
+          sel?.removeAllRanges();
+          sel?.addRange(range);
+        }
+      } catch {
+        // Ignore selection quirks
       }
-    }
+    };
 
-    // Fallback: locate visible button containing a Material/Google Symbols "send" icon
-    if (provider === 'gemini') {
-      const buttons = Array.from(document.querySelectorAll<HTMLButtonElement>('button'));
-      for (const btn of buttons) {
-        if (!isEnabledBtn(btn)) continue;
-        const icon = btn.querySelector('mat-icon, .mat-icon, .google-symbols');
-        const iconTxt = (icon?.textContent || '').trim().toLowerCase();
-        if (iconTxt === 'send' || iconTxt === 'arrow_upward') {
-          return btn;
+    const emitComposerInputSignals = (el: HTMLElement, normalized: string) => {
+      el.classList.remove('ql-blank');
+      placeCaretAtEnd(el);
+      emitGeminiBackgroundWakeup();
+
+      // Never dispatch cancelable beforeinput(insertText) or synthetic ClipboardEvent('paste') on non-empty Quill:
+      // in unfocused tabs Quill's paste/beforeinput handler appends or corrupts Delta.
+      // Instead, after Quill's MutationObserver microtask has ingested the <p> nodes, emit insertFromPaste input + change + keyup
+      // (matching gemini-permissions origin/main writeMultilinePromptToGeminiComposer & agentCast origin/main).
+      try {
+        el.dispatchEvent(
+          new InputEvent('input', {
+            bubbles: true,
+            composed: true,
+            cancelable: false,
+            inputType: 'insertFromPaste',
+            data: normalized,
+          })
+        );
+      } catch {
+        el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+      }
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+      try {
+        el.dispatchEvent(
+          new KeyboardEvent('keyup', {
+            key: ' ',
+            code: 'Space',
+            bubbles: true,
+            composed: true,
+          })
+        );
+      } catch {
+        // Ignore
+      }
+    };
+
+    const setComposerText = async (el: HTMLElement, text: string): Promise<void> => {
+      const normalized = text.replace(/\r\n/g, '\n');
+      try {
+        el.focus();
+      } catch {
+        // Ignore
+      }
+      if (el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement) {
+        const proto =
+          el instanceof HTMLTextAreaElement
+            ? HTMLTextAreaElement.prototype
+            : HTMLInputElement.prototype;
+        const nativeSetter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+        if (nativeSetter) {
+          nativeSetter.call(el, normalized);
+        } else {
+          el.value = normalized;
+        }
+        el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        return;
+      }
+
+      // Trusted-Types-safe Quill / ProseMirror / Angular rich-textarea hydration:
+      // 1. Replace children with <p> per line (never innerHTML or multiline execCommand).
+      // 2. Yield microtask + short tick so Quill's MutationObserver ingests the DOM into Quill's internal Delta BEFORE input fires!
+      const lines = normalized.split('\n');
+      const frag = document.createDocumentFragment();
+      for (const line of lines) {
+        const p = document.createElement('p');
+        if (line.length === 0) {
+          p.appendChild(document.createElement('br'));
+        } else {
+          p.appendChild(document.createTextNode(line));
+        }
+        frag.appendChild(p);
+      }
+      if (typeof el.replaceChildren === 'function') {
+        el.replaceChildren(frag);
+      } else {
+        while (el.firstChild) el.removeChild(el.firstChild);
+        el.appendChild(frag);
+      }
+
+      // Flush Quill MutationObserver microtask & Angular Zone tick before notifying Angular's input listener
+      await Promise.resolve();
+      await wait(d(40));
+
+      // In real browser (non-jsdom), perform a 1-space native Blink edit + delete backspace nudge at end caret
+      // so Quill emits a genuine 'user'-source text-change without changing text or inserting newlines.
+      if (!isJsdom && typeof document.execCommand === 'function') {
+        try {
+          el.focus();
+          placeCaretAtEnd(el);
+          if (document.execCommand('insertText', false, ' ')) {
+            document.execCommand('delete', false);
+          }
+        } catch {
+          // Ignore if execCommand is restricted
         }
       }
+
+      emitComposerInputSignals(el, normalized);
+    };
+
+    const findEnabledSendButton = (): HTMLButtonElement | null => {
+      const sendSelectors =
+        provider === 'chatgpt'
+          ? [
+              'button[data-testid="send-button"]',
+              'button[aria-label*="Send" i]',
+              'button[aria-label*="送信"]',
+            ]
+          : [
+              'button[aria-label*="プロンプトを送信"]',
+              'button[aria-label*="Send message" i]',
+              'button[data-test-id="send-button"]',
+              'button.send-button',
+              'button[aria-label*="Send" i]',
+              'button[aria-label*="送信"]',
+              'button[mattooltip*="送信"]',
+              'button[data-test-id*="send"]',
+              'button.submit',
+            ];
+
+      const scopes: ParentNode[] =
+        provider === 'gemini'
+          ? ([
+              document.querySelector('input-area-v2'),
+              document.querySelector('.input-area-container'),
+              document.querySelector('main, [role="main"], chat-window'),
+              document,
+            ].filter(Boolean) as ParentNode[])
+          : [document];
+
+      const isEnabledSendBtn = (btn: HTMLButtonElement): boolean => {
+        if (provider === 'gemini' && btn.closest(submitNonChatSelector)) return false;
+        if (isButtonDisabled(btn)) return false;
+        if (isStopButtonState(btn)) return false;
+        if (isMicOrVoiceButtonState(btn)) return false;
+        return isVisible(btn);
+      };
+
+      for (const scope of scopes) {
+        for (const sel of sendSelectors) {
+          const btns = Array.from(scope.querySelectorAll<HTMLButtonElement>(sel));
+          for (const btn of btns) {
+            if (isEnabledSendBtn(btn)) return btn;
+          }
+        }
+      }
+
+      // Fallback: locate visible button containing a Material/Google Symbols "send" icon
+      if (provider === 'gemini') {
+        for (const scope of scopes) {
+          const buttons = Array.from(scope.querySelectorAll<HTMLButtonElement>('button'));
+          for (const btn of buttons) {
+            if (!isEnabledSendBtn(btn)) continue;
+            const icon = btn.querySelector('mat-icon, .mat-icon, .google-symbols');
+            const iconTxt = String(icon?.getAttribute('fonticon') || icon?.textContent || '')
+              .trim()
+              .toLowerCase();
+            if (iconTxt === 'send' || iconTxt === 'arrow_upward') {
+              return btn;
+            }
+          }
+        }
+      }
+      return null;
+    };
+
+    const hasStopButtonVisible = (): boolean => {
+      if (provider === 'chatgpt') {
+        return Array.from(
+          document.querySelectorAll(
+            'button[data-testid="stop-button"], button[aria-label*="Stop" i], button[aria-label*="停止"]'
+          )
+        ).some((el) => isStopNodeStrictlyVisible(el) && !isNonStopActionLabel(el));
+      }
+
+      const scopes = ([
+        document.querySelector('input-area-v2'),
+        document.querySelector('.input-area-container'),
+        document.querySelector('main, [role="main"], chat-window'),
+      ].filter(Boolean) as ParentNode[]);
+      const searchRoots: ParentNode[] = scopes.length > 0 ? scopes : [document];
+
+      const explicitStopBtnSel =
+        'button[aria-label*="回答を停止"], button[aria-label*="生成を停止"], button[aria-label*="Stop response" i], button[aria-label*="停止"], button[aria-label*="Stop" i], button[mattooltip*="停止"], button[mattooltip*="Stop" i], button.stop-button, button.send-button.stop, button.stop';
+      const stopIconSel =
+        'mat-icon[fonticon="stop_circle"], mat-icon[fonticon="stop"], .stop-icon';
+
+      for (const scope of searchRoots) {
+        const stopBtns = Array.from(scope.querySelectorAll<HTMLButtonElement>(explicitStopBtnSel));
+        for (const btn of stopBtns) {
+          if (
+            isStopNodeStrictlyVisible(btn) &&
+            !isButtonDisabled(btn) &&
+            isStopButtonState(btn)
+          ) {
+            return true;
+          }
+        }
+
+        const icons = Array.from(scope.querySelectorAll(stopIconSel));
+        for (const icon of icons) {
+          if (!isStopNodeStrictlyVisible(icon)) continue;
+          const btn = icon.closest('button');
+          if (!btn || !isStopNodeStrictlyVisible(btn) || isButtonDisabled(btn)) continue;
+          if (isNonStopActionLabel(btn) || isMicOrVoiceButtonState(btn)) continue;
+          const aria = getButtonCombinedLabel(btn);
+          if (isStopButtonState(btn) || !aria) {
+            return true;
+          }
+        }
+      }
+      return false;
+    };
+
+    const triggerRealisticClick = (btn: HTMLButtonElement) => {
+      const init: MouseEventInit = {
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+        view: window,
+        button: 0,
+        buttons: 1,
+      };
+      try {
+        if (typeof PointerEvent === 'function') {
+          btn.dispatchEvent(
+            new PointerEvent('pointerdown', { ...init, pointerId: 1, isPrimary: true })
+          );
+        }
+        btn.dispatchEvent(new MouseEvent('mousedown', init));
+        if (typeof PointerEvent === 'function') {
+          btn.dispatchEvent(
+            new PointerEvent('pointerup', { ...init, buttons: 0, pointerId: 1, isPrimary: true })
+          );
+        }
+        btn.dispatchEvent(new MouseEvent('mouseup', { ...init, buttons: 0 }));
+      } catch {
+        // Fall back to standard click
+      }
+      btn.click();
+    };
+
+    const dispatchComposerEnter = (el: HTMLElement, ctrlOrMeta = false) => {
+      try {
+        el.focus();
+      } catch {
+        // Ignore
+      }
+      placeCaretAtEnd(el);
+      const init: KeyboardEventInit = {
+        key: 'Enter',
+        code: 'Enter',
+        keyCode: 13,
+        which: 13,
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+        ctrlKey: ctrlOrMeta,
+        metaKey: ctrlOrMeta,
+      };
+      el.dispatchEvent(new KeyboardEvent('keydown', init));
+      el.dispatchEvent(new KeyboardEvent('keypress', init));
+      el.dispatchEvent(new KeyboardEvent('keyup', init));
+    };
+
+    const wasStopVisibleBeforeSubmit = hasStopButtonVisible();
+
+    const checkSubmitDispatched = (submittedLen: number): boolean => {
+      if (window.location.href !== initialUrl) return true;
+      if (document.querySelectorAll(userTurnSelector).length > initialUserCount) return true;
+      const nowNodes = Array.from(
+        submitChatRoot.querySelectorAll<HTMLElement>(containerSelector)
+      ).filter((el) => provider !== 'gemini' || !el.closest(submitNonChatSelector));
+      if (nowNodes.length > initialCount) return true;
+      const currentLen = getComposerLength(composer!);
+      if (submittedLen > 0 && currentLen <= Math.min(20, Math.floor(submittedLen * 0.25))) {
+        return true;
+      }
+      if (
+        !wasStopVisibleBeforeSubmit &&
+        hasStopButtonVisible() &&
+        (submittedLen === 0 || currentLen < Math.floor(submittedLen * 0.8))
+      ) {
+        return true;
+      }
+      return false;
+    };
+
+    await setComposerText(composer, promptText);
+    const normalizedPrompt = promptText.replace(/\r\n/g, '\n');
+    let submittedLen = getComposerLength(composer);
+
+    // Wait up to 4s for Angular/Quill/React change detection to flip Mic/disabled -> active Send button
+    let sendBtn: HTMLButtonElement | null = null;
+    for (let i = 0; i < 16; i++) {
+      if (i % 2 === 0) emitGeminiBackgroundWakeup();
+      sendBtn = findEnabledSendButton();
+      if (sendBtn) break;
+      if (i === 5 && provider === 'gemini') {
+        emitComposerInputSignals(composer, normalizedPrompt);
+        submittedLen = getComposerLength(composer) || submittedLen;
+      }
+      await wait(d(200));
+      sendBtn = findEnabledSendButton();
+      if (sendBtn) break;
     }
-    return null;
-  };
 
-  const hasStopButtonVisible = (): boolean => {
-    const stopSel =
-      provider === 'chatgpt'
-        ? 'button[data-testid="stop-button"], button[aria-label*="Stop" i], button[aria-label*="停止"]'
-        : 'button[aria-label*="停止"], button[aria-label*="Stop" i], button.send-button.stop, .stop-button, .stop-icon';
-    return Array.from(document.querySelectorAll(stopSel)).some((el) => isVisible(el));
-  };
-
-  const checkSubmitDispatched = (submittedLen: number): boolean => {
-    if (window.location.href !== initialUrl) return true;
-    if (document.querySelectorAll(userTurnSelector).length > initialUserCount) return true;
-    if (document.querySelectorAll(containerSelector).length > initialCount) return true;
-    if (hasStopButtonVisible()) return true;
-    const currentLen = getComposerLength(composer!);
-    if (submittedLen > 0 && currentLen <= Math.floor(submittedLen * 0.25)) return true;
-    return false;
-  };
-
-  setComposerText(composer, promptText);
-  const submittedLen = getComposerLength(composer);
-
-  // Wait up to 4s for Angular/Quill/React change detection to enable the Send button
-  let sendBtn: HTMLButtonElement | null = null;
-  for (let i = 0; i < 16; i++) {
-    await wait(d(250));
-    sendBtn = findEnabledSendButton();
-    if (sendBtn) break;
-  }
-
-  let submitMethod: 'button' | 'enter' = 'enter';
-  if (sendBtn) {
-    submitMethod = 'button';
-    sendBtn.click();
-  } else {
-    composer.focus();
-    composer.dispatchEvent(
-      new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true })
-    );
-    composer.dispatchEvent(
-      new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true })
-    );
-  }
-
-  // Verify dispatch for up to 2.5s; if still unverified, retry once with button or Enter
-  let submitVerified = false;
-  for (let i = 0; i < 10; i++) {
-    await wait(d(250));
-    if (checkSubmitDispatched(submittedLen)) {
-      submitVerified = true;
-      break;
-    }
-  }
-
-  // Only retry if the first dispatch was an Enter fallback OR the composer still holds the full unsent text
-  // (avoids duplicate submissions when the provider accepted the first click with delayed UI feedback).
-  const composerStillUnsent =
-    submittedLen > 0 && getComposerLength(composer) >= Math.floor(submittedLen * 0.8);
-  if (!submitVerified && (submitMethod === 'enter' || composerStillUnsent)) {
-    const retryBtn = findEnabledSendButton();
-    if (retryBtn && (submitMethod === 'enter' || retryBtn === sendBtn)) {
+    let submitMethod: 'button' | 'enter' = 'enter';
+    if (sendBtn) {
       submitMethod = 'button';
-      retryBtn.click();
-    } else if (submitMethod === 'enter') {
-      composer.focus();
-      composer.dispatchEvent(
-        new KeyboardEvent('keydown', {
-          key: 'Enter',
-          code: 'Enter',
-          keyCode: 13,
-          ctrlKey: provider === 'gemini',
-          bubbles: true,
-        })
-      );
+      triggerRealisticClick(sendBtn);
+    } else {
+      dispatchComposerEnter(composer, false);
     }
-    for (let i = 0; i < 6; i++) {
+
+    let submitVerified = false;
+    for (let i = 0; i < 8; i++) {
       await wait(d(250));
       if (checkSubmitDispatched(submittedLen)) {
         submitVerified = true;
         break;
       }
     }
-  }
 
-  // If no send button was ever found AND no DOM/URL dispatch signal appeared, fail fast instead of hanging 90s
-  if (submitMethod === 'enter' && !submitVerified) {
+    const isComposerStillUnsent = () =>
+      submittedLen > 0 && getComposerLength(composer!) >= Math.floor(submittedLen * 0.8);
+
+    // Strategy 2: Re-sync composer signals, pulse background wakeup, and perform direct .click() if still unsent
+    if (!submitVerified && (submitMethod === 'enter' || isComposerStillUnsent())) {
+      emitComposerInputSignals(composer, normalizedPrompt);
+      await wait(d(80));
+      const retryBtn = findEnabledSendButton();
+      if (retryBtn) {
+        submitMethod = 'button';
+        retryBtn.click();
+        for (let i = 0; i < 5; i++) {
+          await wait(d(250));
+          if (checkSubmitDispatched(submittedLen)) {
+            submitVerified = true;
+            break;
+          }
+        }
+      }
+    }
+
+    // Strategy 3: Native Enter key inside Quill/ProseMirror editor if button click was ignored in background tab
+    if (!submitVerified && isComposerStillUnsent()) {
+      dispatchComposerEnter(composer, false);
+      for (let i = 0; i < 5; i++) {
+        await wait(d(250));
+        if (checkSubmitDispatched(submittedLen)) {
+          submitVerified = true;
+          break;
+        }
+      }
+    }
+
+    // Strategy 4: Ctrl/Meta+Enter fallback if still unsent
+    if (!submitVerified && (submitMethod === 'enter' || isComposerStillUnsent())) {
+      dispatchComposerEnter(composer, provider === 'gemini');
+      for (let i = 0; i < 4; i++) {
+        await wait(d(250));
+        if (checkSubmitDispatched(submittedLen)) {
+          submitVerified = true;
+          break;
+        }
+      }
+    }
+
+    // If no send button was ever found AND no DOM/URL dispatch signal appeared, fail fast instead of hanging
+    if (submitMethod === 'enter' && !submitVerified) {
+      return {
+        ok: false,
+        error: `${providerName} の送信ボタンが見つからず、プロンプトを送信できませんでした（UI変更または入力未反映の可能性があります）。`,
+        initialCount,
+        initialLastText,
+        submitMethod,
+        submitVerified: false,
+      };
+    }
+
     return {
-      ok: false,
-      error: `${providerName} の送信ボタンが見つからず、プロンプトを送信できませんでした（UI変更または入力未反映の可能性があります）。`,
+      ok: true,
       initialCount,
       initialLastText,
       submitMethod,
-      submitVerified: false,
+      submitVerified,
     };
-  }
-
-  return {
-    ok: true,
-    initialCount,
-    initialLastText,
-    submitMethod,
-    submitVerified,
-  };
   } catch (err) {
     return {
       ok: false,
@@ -440,444 +778,689 @@ export async function runDomSubmitPromptInWebSession(
 /**
  * Synchronous DOM snapshot reader invoked repeatedly from the Service Worker polling loop.
  * Avoids background-tab setTimeout throttling and long-pending executeScript calls, and robustly
- * extracts Gemini/ChatGPT JSON responses even when thinking panels, trailing empty nodes, or
- * feedback widgets are present in the DOM.
+ * extracts Gemini/ChatGPT responses even when thinking panels, idle .stop-icon children inside
+ * Send/Mic buttons, or Neon overlays are present in the DOM.
  * Exported for jsdom unit testing.
  */
 export function runDomReadWebSessionState(
   provider: 'chatgpt' | 'gemini',
   initialCount: number,
-  initialLastText: string
+  initialLastText: string,
+  requiredSentinel = ''
 ): WebSessionPollState {
   try {
-  const isJsdom = typeof navigator !== 'undefined' && /jsdom/i.test(navigator.userAgent || '');
+    const isJsdom = typeof navigator !== 'undefined' && /jsdom/i.test(navigator.userAgent || '');
 
-  const href = window.location.href.toLowerCase();
-  if (
-    href.includes('/auth/login') ||
-    href.includes('accounts.google.com') ||
-    document.querySelector('a[href*="/auth/login"], button[data-testid="login-button"]')
-  ) {
-    return {
-      ok: false,
-      error: `${provider === 'chatgpt' ? 'ChatGPT' : 'Gemini'} のログインが切れました。再ログインしてからお試しください。`,
-      responseText: '',
-      hasCompleteJson: false,
-      isGenerating: false,
-      hasCompletionUi: false,
-      responseCount: 0,
-    };
-  }
-
-  const isVisible = (el: Element | null): boolean => {
-    if (!(el instanceof HTMLElement)) return false;
-    if (el.getAttribute('aria-hidden') === 'true') return false;
-    const style = window.getComputedStyle(el);
-    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
-      return false;
-    }
-    if (!isJsdom) {
-      const rect = el.getBoundingClientRect();
-      if (rect.width === 0 && rect.height === 0) return false;
-    }
-    return true;
-  };
-
-  const analyzeJson = (raw: string): { complete: boolean; hasScriptKeys: boolean } => {
-    if (!raw || !raw.includes('{') || !raw.includes('}')) {
-      return { complete: false, hasScriptKeys: false };
+    const href = window.location.href.toLowerCase();
+    if (
+      href.includes('/auth/login') ||
+      href.includes('accounts.google.com') ||
+      document.querySelector('a[href*="/auth/login"], button[data-testid="login-button"]')
+    ) {
+      return {
+        ok: false,
+        error: `${provider === 'chatgpt' ? 'ChatGPT' : 'Gemini'} のログインが切れました。再ログインしてからお試しください。`,
+        responseText: '',
+        hasCompleteJson: false,
+        isGenerating: false,
+        hasCompletionUi: false,
+        responseCount: 0,
+      };
     }
 
-    const tryParseObject = (candidate: string): { complete: boolean; hasScriptKeys: boolean } | null => {
+    const nonChatChromeSelector = [
+      'bard-sidenav',
+      'side-navigation-content',
+      '[data-test-id="side-nav-container"]',
+      'nav',
+      'aside',
+      'header',
+      '.cdk-overlay-container',
+      '.cdk-overlay-pane',
+      '[role="dialog"]',
+      '[role="alertdialog"]',
+      '[role="alert"]',
+      '[role="status"]',
+      '[role="menu"]',
+      'snack-bar-container',
+      'simple-snack-bar',
+      'mat-snack-bar-container',
+      '[data-test-id*="notification"]',
+      '[data-test-id*="toast"]',
+      '[data-test-id*="banner"]',
+      '[data-test-id*="background-task"]',
+      '[data-test-id*="confirmation"]',
+    ].join(', ');
+
+    if (provider === 'gemini') {
       try {
-        const parsed = JSON.parse(candidate);
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          const obj = parsed as Record<string, unknown>;
-          const wrapperKeys = ['podcast', 'script', 'episode', 'data', 'result', 'output', 'response'];
-          const hasWrappedChapters = wrapperKeys.some((k) => {
-            const inner = obj[k];
-            return Boolean(
-              inner &&
-                typeof inner === 'object' &&
-                !Array.isArray(inner) &&
-                Array.isArray((inner as Record<string, unknown>).chapters)
-            );
-          });
-          const hasScriptKeys =
-            Array.isArray(obj.chapters) ||
-            Array.isArray(obj.turns) ||
-            hasWrappedChapters;
-          return { complete: true, hasScriptKeys };
+        document.documentElement?.setAttribute('data-gemini-gravity-active', 'true');
+        document.documentElement?.setAttribute('data-gemini-permissions-active', 'true');
+        if (typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+          window.dispatchEvent(new CustomEvent('gemini-gravity:wakeup'));
+          window.dispatchEvent(new CustomEvent('gemini-permissions:wakeup'));
         }
       } catch {
-        // Not valid JSON yet
+        // Ignore
       }
-      return null;
+    }
+
+    const isTrulyForegroundFocused = (): boolean => {
+      if (isJsdom) return false;
+      if (document.visibilityState !== 'visible') return false;
+      if (document.documentElement?.hasAttribute('data-gg-core-bridge')) {
+        if (typeof document.hasFocus === 'function' && !document.hasFocus()) return false;
+      }
+      return true;
     };
 
-    // 1. Check markdown ```json ... ``` blocks first
-    const fenceRegex = /```(?:json)?\s*([\s\S]*?)```/gi;
-    let fenceMatch: RegExpExecArray | null;
-    while ((fenceMatch = fenceRegex.exec(raw)) !== null) {
-      const res = tryParseObject(fenceMatch[1].trim());
-      if (res) return res;
-    }
+    const isVisible = (el: Element | null): boolean => {
+      if (!(el instanceof HTMLElement) || el.isConnected === false) return false;
+      if (el.getAttribute('aria-hidden') === 'true') return false;
+      if (el.classList.contains('hidden') || el.classList.contains('ng-hide')) return false;
+      if (el.closest('[hidden], [inert], [aria-hidden="true"], .hidden, .ng-hide')) return false;
+      const style = window.getComputedStyle(el);
+      if (
+        style.display === 'none' ||
+        style.visibility === 'hidden' ||
+        style.visibility === 'collapse' ||
+        Number.parseFloat(style.opacity || '1') <= 0.05
+      ) {
+        return false;
+      }
+      if (isTrulyForegroundFocused()) {
+        const rect = el.getBoundingClientRect();
+        if (rect.width === 0 && rect.height === 0) return false;
+      }
+      return true;
+    };
 
-    // 2. Scan for balanced top-level JSON objects (don't stop at a non-JSON '{' in leading prose)
-    let searchFrom = 0;
-    let attempts = 0;
-    while (attempts < 8) {
-      const startBrace = raw.indexOf('{', searchFrom);
-      if (startBrace < 0) break;
-      attempts++;
+    const isStopNodeStrictlyVisible = (el: Element | null): el is HTMLElement => {
+      if (!isVisible(el)) return false;
+      const htmlEl = el as HTMLElement;
+      if ((htmlEl as HTMLButtonElement).disabled === true || htmlEl.matches?.(':disabled')) {
+        return false;
+      }
+      if (htmlEl.getAttribute('aria-disabled') === 'true') return false;
+      if (htmlEl.closest(`[aria-disabled="true"], ${nonChatChromeSelector}`)) return false;
+      if (
+        isTrulyForegroundFocused() &&
+        typeof (htmlEl as HTMLElement & { checkVisibility?: (opts?: Record<string, boolean>) => boolean })
+          .checkVisibility === 'function'
+      ) {
+        const ok = (
+          htmlEl as HTMLElement & { checkVisibility: (opts?: Record<string, boolean>) => boolean }
+        ).checkVisibility({ visibilityProperty: true, opacityProperty: true });
+        if (!ok) return false;
+      }
+      return true;
+    };
 
-      let depth = 0;
-      let inString = false;
-      let escaped = false;
-      let matchedEnd = -1;
-      for (let i = startBrace; i < raw.length; i++) {
-        const ch = raw[i];
-        if (inString) {
-          if (escaped) {
-            escaped = false;
-          } else if (ch === '\\') {
-            escaped = true;
-          } else if (ch === '"') {
-            inString = false;
+    const getButtonCombinedLabel = (btn: Element): string => {
+      const aria = String(btn.getAttribute('aria-label') || '').trim();
+      const tooltip = String(
+        btn.getAttribute('mattooltip') || btn.getAttribute('title') || ''
+      ).trim();
+      return `${aria} ${tooltip}`.trim();
+    };
+
+    const isNonStopActionLabel = (btn: Element): boolean => {
+      const combined = getButtonCombinedLabel(btn);
+      return /(?:送信|send|submit|音声|マイク|microphone|\bmic\b|voice|live)/i.test(combined);
+    };
+
+    const isStopButtonState = (btn: Element | null): boolean => {
+      if (!btn) return false;
+      if (isNonStopActionLabel(btn)) return false;
+      const combined = getButtonCombinedLabel(btn);
+      if (
+        /(?:回答を停止|生成を停止|ストリーミングを停止|stop\s*(?:response|generating|streaming)|^停止$|^stop$)/i.test(
+          combined
+        )
+      ) {
+        return true;
+      }
+      if (btn.classList.contains('stop-button') || btn.classList.contains('stop')) return true;
+      if (btn.matches?.('button.stop-button, button.send-button.stop, button.stop')) return true;
+      return false;
+    };
+
+    const isMicOrVoiceButtonState = (btn: Element | null): boolean => {
+      if (!btn) return false;
+      const combined = getButtonCombinedLabel(btn);
+      if (
+        /(?:音声|マイク|microphone|\bmic\b|voice|live)/i.test(combined) &&
+        !/(?:送信|send|submit)/i.test(combined)
+      ) {
+        return true;
+      }
+      const iconEl = btn.querySelector('mat-icon[fonticon], mat-icon, .mat-icon, .google-symbols');
+      const iconName = String(
+        iconEl?.getAttribute('fonticon') || iconEl?.textContent || ''
+      )
+        .trim()
+        .toLowerCase();
+      if (/^(?:mic|mic_none|keyboard_voice|graphic_eq|hearing|speech_to_text)$/.test(iconName)) {
+        return true;
+      }
+      return false;
+    };
+
+    const isButtonDisabled = (btn: Element | null): boolean => {
+      if (!btn) return true;
+      if ((btn as HTMLButtonElement).disabled === true || btn.matches?.(':disabled')) return true;
+      if (String(btn.getAttribute('aria-disabled') || '').toLowerCase() === 'true') return true;
+      if (
+        btn.classList.contains('disabled') ||
+        btn.classList.contains('mat-mdc-button-disabled')
+      ) {
+        return true;
+      }
+      return false;
+    };
+
+    const analyzeJson = (raw: string): { complete: boolean; hasScriptKeys: boolean } => {
+      if (!raw || !raw.includes('{') || !raw.includes('}')) {
+        return { complete: false, hasScriptKeys: false };
+      }
+
+      const tryParseObject = (
+        candidate: string
+      ): { complete: boolean; hasScriptKeys: boolean } | null => {
+        try {
+          const parsed = JSON.parse(candidate);
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            const obj = parsed as Record<string, unknown>;
+            const wrapperKeys = [
+              'podcast',
+              'script',
+              'episode',
+              'sceneScript',
+              'scene_script',
+              'data',
+              'result',
+              'output',
+              'response',
+            ];
+            const hasWrappedScript = wrapperKeys.some((k) => {
+              const inner = obj[k];
+              if (!inner || typeof inner !== 'object' || Array.isArray(inner)) return false;
+              const rec = inner as Record<string, unknown>;
+              return (
+                Array.isArray(rec.chapters) ||
+                (Array.isArray(rec.scenes) && Array.isArray(rec.beats))
+              );
+            });
+            const hasScriptKeys =
+              Array.isArray(obj.chapters) ||
+              Array.isArray(obj.turns) ||
+              (Array.isArray(obj.scenes) && Array.isArray(obj.beats)) ||
+              hasWrappedScript;
+            return { complete: true, hasScriptKeys };
           }
-          continue;
+        } catch {
+          // Not valid JSON yet
         }
-        if (ch === '"') {
-          inString = true;
-        } else if (ch === '{') {
-          depth++;
-        } else if (ch === '}') {
-          depth--;
-          if (depth === 0) {
-            matchedEnd = i;
-            break;
-          }
+        return null;
+      };
+
+      let fallbackComplete: { complete: boolean; hasScriptKeys: boolean } | null = null;
+
+      // 1. Check markdown ```json ... ``` blocks first (keep scanning until hasScriptKeys === true)
+      const fenceRegex = /```(?:json)?\s*([\s\S]*?)```/gi;
+      let fenceMatch: RegExpExecArray | null;
+      while ((fenceMatch = fenceRegex.exec(raw)) !== null) {
+        const res = tryParseObject(fenceMatch[1].trim());
+        if (res) {
+          if (res.hasScriptKeys) return res;
+          if (!fallbackComplete) fallbackComplete = res;
         }
       }
 
-      if (matchedEnd > startBrace) {
-        const slice = raw.slice(startBrace, matchedEnd + 1);
-        const res = tryParseObject(slice);
-        if (res) return res;
-        searchFrom = matchedEnd + 1;
-      } else {
-        // Outer '{' is still unclosed (streaming/truncated); do not scan inner '{' objects
-        break;
+      // 2. Scan for balanced top-level JSON objects (do not early-exit on a small leading `{...}` without script keys)
+      let searchFrom = 0;
+      let attempts = 0;
+      while (attempts < 24) {
+        const startBrace = raw.indexOf('{', searchFrom);
+        if (startBrace < 0) break;
+        attempts++;
+
+        let depth = 0;
+        let inString = false;
+        let escaped = false;
+        let matchedEnd = -1;
+        for (let i = startBrace; i < raw.length; i++) {
+          const ch = raw[i];
+          if (inString) {
+            if (escaped) {
+              escaped = false;
+            } else if (ch === '\\') {
+              escaped = true;
+            } else if (ch === '"') {
+              inString = false;
+            }
+            continue;
+          }
+          if (ch === '"') {
+            inString = true;
+          } else if (ch === '{') {
+            depth++;
+          } else if (ch === '}') {
+            depth--;
+            if (depth === 0) {
+              matchedEnd = i;
+              break;
+            }
+          }
+        }
+
+        if (matchedEnd > startBrace) {
+          const slice = raw.slice(startBrace, matchedEnd + 1);
+          const res = tryParseObject(slice);
+          if (res) {
+            if (res.hasScriptKeys) return res;
+            if (!fallbackComplete) fallbackComplete = res;
+          }
+          searchFrom = matchedEnd + 1;
+        } else {
+          break;
+        }
       }
-    }
 
-    return { complete: false, hasScriptKeys: false };
-  };
+      return fallbackComplete || { complete: false, hasScriptKeys: false };
+    };
 
-  const nonChatChromeSelector = [
-    'bard-sidenav',
-    'side-navigation-content',
-    '[data-test-id="side-nav-container"]',
-    'nav',
-    'aside',
-    'header',
-    '.cdk-overlay-container',
-    '.cdk-overlay-pane',
-    '[role="dialog"]',
-    '[role="alertdialog"]',
-    '[role="alert"]',
-    '[role="status"]',
-    '[role="menu"]',
-    'snack-bar-container',
-    'simple-snack-bar',
-    'mat-snack-bar-container',
-    '[data-test-id*="notification"]',
-    '[data-test-id*="toast"]',
-    '[data-test-id*="banner"]',
-    '[data-test-id*="background-task"]',
-    '[data-test-id*="confirmation"]',
-  ].join(', ');
-
-  const skipInsideSelector = [
-    'user-query',
-    '.query-text',
-    '[data-test-id*="user-query"]',
-    'model-thoughts',
-    '.thoughts-container',
-    '.thought-content',
-    '[data-test-id*="thought"]',
-    '.thinking-container',
-    nonChatChromeSelector,
-  ].join(', ');
-
-  const extractCleanText = (node: Element): string => {
-    const clone = node.cloneNode(true) as Element;
-    const stripSelectors = [
+    const skipInsideSelector = [
+      'user-query',
+      '.query-text',
+      '[data-test-id*="user-query"]',
       'model-thoughts',
       '.thoughts-container',
       '.thought-content',
       '[data-test-id*="thought"]',
       '.thinking-container',
-      'message-actions',
-      '.response-footer',
-      '.actions-container',
-      '.code-block-decoration',
-      '.code-block-header',
-      '[role="dialog"]',
-      '[role="alertdialog"]',
-      '[role="alert"]',
-      '[role="status"]',
-      '[data-test-id*="confirmation"]',
-      '[data-test-id*="notification"]',
-      '[data-test-id*="toast"]',
-      '[data-test-id*="banner"]',
-      'button',
-    ];
-    for (const sel of stripSelectors) {
-      clone.querySelectorAll(sel).forEach((el) => el.remove());
-    }
-    return (clone.textContent || '').trim();
-  };
+      nonChatChromeSelector,
+    ].join(', ');
 
-  const candidates: string[] = [];
-  const seenTexts = new Set<string>();
-  const pushCandidate = (txt: string) => {
-    const trimmed = txt.trim();
-    if (!trimmed) return;
-    if (seenTexts.has(trimmed)) return;
-    seenTexts.add(trimmed);
-    candidates.push(trimmed);
-  };
-
-  let responseCount = 0;
-  let hasModelResponse = false;
-  let latestResponseContainer: Element | null = null;
-
-  if (provider === 'chatgpt') {
-    const nodes = Array.from(document.querySelectorAll('[data-message-author-role="assistant"]'));
-    responseCount = nodes.length;
-    hasModelResponse = nodes.length > 0;
-    latestResponseContainer = nodes[nodes.length - 1] || null;
-    for (let i = nodes.length - 1; i >= 0; i--) {
-      const node = nodes[i];
-      const codeBlocks = Array.from(node.querySelectorAll('pre code'));
-      for (let j = codeBlocks.length - 1; j >= 0; j--) {
-        pushCandidate(codeBlocks[j].textContent || '');
+    const extractCleanText = (node: Element): string => {
+      const clone = node.cloneNode(true) as Element;
+      const stripSelectors = [
+        'model-thoughts',
+        '.thoughts-container',
+        '.thought-content',
+        '[data-test-id*="thought"]',
+        '.thinking-container',
+        'message-actions',
+        '.response-footer',
+        '.actions-container',
+        '.code-block-decoration',
+        '.code-block-header',
+        '[role="dialog"]',
+        '[role="alertdialog"]',
+        '[role="alert"]',
+        '[role="status"]',
+        '[data-test-id*="confirmation"]',
+        '[data-test-id*="notification"]',
+        '[data-test-id*="toast"]',
+        '[data-test-id*="banner"]',
+        'button',
+      ];
+      for (const sel of stripSelectors) {
+        clone.querySelectorAll(sel).forEach((el) => el.remove());
       }
-      pushCandidate(node.textContent || '');
-    }
-  } else {
+      return (clone.textContent || '').trim();
+    };
+
+    const candidates: string[] = [];
+    const seenTexts = new Set<string>();
+    const pushCandidate = (txt: string) => {
+      const trimmed = txt.trim();
+      if (!trimmed) return;
+      if (seenTexts.has(trimmed)) return;
+      seenTexts.add(trimmed);
+      candidates.push(trimmed);
+    };
+
+    let responseCount = 0;
+    let hasModelResponse = false;
+    let latestResponseContainer: Element | null = null;
     const chatRoot: ParentNode =
-      document.querySelector('main, chat-window, #chat-history, infinite-scroller.chat-history') ||
-      document;
-    const modelResponses = Array.from(chatRoot.querySelectorAll('model-response')).filter(
-      (el) => !el.closest(nonChatChromeSelector)
-    );
-    const allLegacy = Array.from(
-      chatRoot.querySelectorAll('model-response, message-content, .model-response-text')
-    ).filter((el) => !el.closest(nonChatChromeSelector));
-    responseCount = allLegacy.length;
-    hasModelResponse = modelResponses.length > 0;
-    latestResponseContainer = modelResponses[modelResponses.length - 1] || null;
+      provider === 'gemini'
+        ? document.querySelector('main, chat-window, #chat-history, infinite-scroller.chat-history') ||
+          document
+        : document;
 
-    // Prioritize elements inside the latest model-response turns
-    for (let i = modelResponses.length - 1; i >= 0; i--) {
-      const mr = modelResponses[i];
-      const codeBlocks = Array.from(mr.querySelectorAll('pre code, code-block code'));
-      for (let j = codeBlocks.length - 1; j >= 0; j--) {
-        if (codeBlocks[j].closest(skipInsideSelector)) continue;
-        pushCandidate(codeBlocks[j].textContent || '');
+    if (provider === 'chatgpt') {
+      const nodes = Array.from(document.querySelectorAll('[data-message-author-role="assistant"]'));
+      responseCount = nodes.length;
+      hasModelResponse = nodes.length > 0;
+      latestResponseContainer = nodes[nodes.length - 1] || null;
+      for (let i = nodes.length - 1; i >= 0; i--) {
+        const node = nodes[i];
+        const turnText = (node.textContent || '').trim();
+        const turnHasSentinel = Boolean(requiredSentinel && turnText.includes(requiredSentinel));
+        const codeBlocks = Array.from(node.querySelectorAll('pre code'));
+        for (let j = codeBlocks.length - 1; j >= 0; j--) {
+          const codeTxt = (codeBlocks[j].textContent || '').trim();
+          if (turnHasSentinel && codeTxt && !codeTxt.includes(requiredSentinel)) {
+            const cInfo = analyzeJson(codeTxt);
+            if (cInfo.complete && cInfo.hasScriptKeys) {
+              pushCandidate(`${codeTxt}\n${requiredSentinel}`);
+            }
+          }
+          pushCandidate(codeTxt);
+        }
+        pushCandidate(turnText);
       }
-      const msgContents = Array.from(
-        mr.querySelectorAll('message-content, .model-response-text, .markdown')
-      );
-      for (let j = msgContents.length - 1; j >= 0; j--) {
-        if (msgContents[j].closest(skipInsideSelector)) continue;
-        pushCandidate(extractCleanText(msgContents[j]));
-      }
-      pushCandidate(extractCleanText(mr));
-    }
-
-    // Fallback scan only when <model-response> wrapper is absent (scoped to chatRoot & excluding non-chat overlays/banners)
-    if (modelResponses.length === 0) {
-      const fallbackNodes = Array.from(
-        chatRoot.querySelectorAll(
-          'message-content, .model-response-text, structured-content-container, response-container'
-        )
-      );
-      for (let i = fallbackNodes.length - 1; i >= 0; i--) {
-        const node = fallbackNodes[i];
-        if (node.closest(skipInsideSelector)) continue;
-        pushCandidate(extractCleanText(node));
-      }
-    }
-  }
-
-  // Filter out stale pre-submit text if DOM node count hasn't increased
-  const filteredCandidates = candidates.filter((txt) => {
-    if (
-      responseCount <= initialCount &&
-      initialLastText &&
-      txt.slice(0, 400) === initialLastText
-    ) {
-      return false;
-    }
-    return true;
-  });
-
-  // Pick best candidate:
-  // 1) Complete parseable JSON with podcast script keys ("chapters" / "turns" / "title")
-  // 2) Complete parseable JSON object
-  // 3) Streaming JSON fragment containing '{' and '"' (longest)
-  // 4) Latest non-empty response text
-  let bestText = '';
-  let bestComplete = false;
-  let bestHasScriptKeys = false;
-  let bestScore = -1;
-
-  for (const txt of filteredCandidates) {
-    const info = analyzeJson(txt);
-    let score = 1;
-    if (info.complete && info.hasScriptKeys) {
-      score = 400 + Math.min(txt.length, 500000) / 1000000;
-    } else if (info.complete) {
-      score = 300 + Math.min(txt.length, 500000) / 1000000;
-    } else if (txt.includes('{') && txt.includes('"')) {
-      score = 200 + Math.min(txt.length, 500000) / 1000000;
     } else {
-      score = 100;
-    }
-    if (score > bestScore) {
-      bestScore = score;
-      bestText = txt;
-      bestComplete = info.complete;
-      bestHasScriptKeys = info.hasScriptKeys;
-    }
-  }
+      const modelResponses = Array.from(chatRoot.querySelectorAll('model-response')).filter(
+        (el) => !el.closest(nonChatChromeSelector)
+      );
+      const allLegacy = Array.from(
+        chatRoot.querySelectorAll('model-response, message-content, .model-response-text')
+      ).filter((el) => !el.closest(nonChatChromeSelector));
+      responseCount = allLegacy.length;
+      hasModelResponse = modelResponses.length > 0;
+      latestResponseContainer = modelResponses[modelResponses.length - 1] || null;
 
-  // Detect whether generation is currently in progress
-  let isGenerating = false;
-  if (provider === 'chatgpt') {
-    const stopEls = document.querySelectorAll(
-      'button[data-testid="stop-button"], button[aria-label*="Stop" i], button[aria-label*="停止"]'
-    );
-    for (const el of Array.from(stopEls)) {
-      if (isVisible(el)) {
-        isGenerating = true;
-        break;
+      for (let i = modelResponses.length - 1; i >= 0; i--) {
+        const mr = modelResponses[i];
+        const mrClean = extractCleanText(mr);
+        const mrHasSentinel = Boolean(requiredSentinel && mrClean.includes(requiredSentinel));
+        const codeBlocks = Array.from(mr.querySelectorAll('pre code, code-block code'));
+        for (let j = codeBlocks.length - 1; j >= 0; j--) {
+          if (codeBlocks[j].closest(skipInsideSelector)) continue;
+          const codeTxt = (codeBlocks[j].textContent || '').trim();
+          // If Gemini placed SCENESCRIPT_SENTINEL right after </pre></code>, attach sentinel to pure script JSON code block
+          // so clean <pre><code> JSON wins over prose-contaminated <model-response>.textContent (without hijacking Stage 1 Markdown!)
+          if (mrHasSentinel && codeTxt && !codeTxt.includes(requiredSentinel)) {
+            const cInfo = analyzeJson(codeTxt);
+            if (cInfo.complete && cInfo.hasScriptKeys) {
+              pushCandidate(`${codeTxt}\n${requiredSentinel}`);
+            }
+          }
+          pushCandidate(codeTxt);
+        }
+        const msgContents = Array.from(
+          mr.querySelectorAll('message-content, .model-response-text, .markdown')
+        );
+        for (let j = msgContents.length - 1; j >= 0; j--) {
+          if (msgContents[j].closest(skipInsideSelector)) continue;
+          pushCandidate(extractCleanText(msgContents[j]));
+        }
+        pushCandidate(mrClean);
+      }
+
+      if (modelResponses.length === 0) {
+        const fallbackNodes = Array.from(
+          chatRoot.querySelectorAll(
+            'message-content, .model-response-text, structured-content-container, response-container'
+          )
+        );
+        for (let i = fallbackNodes.length - 1; i >= 0; i--) {
+          const node = fallbackNodes[i];
+          if (node.closest(skipInsideSelector)) continue;
+          pushCandidate(extractCleanText(node));
+        }
       }
     }
-  } else {
-    const stopSelectors = [
-      'button[aria-label*="停止"]',
-      'button[aria-label*="Stop" i]',
-      'button[mattooltip*="停止"]',
-      'button[mattooltip*="Stop" i]',
-      'button[data-test-id*="stop"]',
-      'button.send-button.stop',
-      '.stop-button',
-      '.stop-icon',
-    ];
-    for (const sel of stopSelectors) {
-      const el = document.querySelector(sel);
-      if (el && isVisible(el)) {
-        isGenerating = true;
-        break;
+
+    const filteredCandidates = candidates.filter((txt) => {
+      if (
+        responseCount <= initialCount &&
+        initialLastText &&
+        txt.slice(0, 400) === initialLastText
+      ) {
+        return false;
+      }
+      return true;
+    });
+
+    // Pick best candidate:
+    // 0a) Pure JSON code block with script keys + requiredSentinel (Stage 2 clean <pre><code> JSON)
+    // 0b) Full text containing requiredSentinel (Stage 1 Markdown Dossier)
+    // 1) Complete parseable JSON with podcast/SceneScript keys
+    // 2) Complete parseable JSON object
+    // 3) Streaming JSON fragment or longest prose when sentinel requested
+    // 4) Latest non-empty response text
+    let bestText = '';
+    let bestComplete = false;
+    let bestHasScriptKeys = false;
+    let bestScore = -1;
+
+    for (const txt of filteredCandidates) {
+      const strippedForJsonCheck = requiredSentinel
+        ? txt.split(requiredSentinel).join('').trim()
+        : txt.trim();
+      const info = analyzeJson(strippedForJsonCheck);
+      let score = 1;
+      if (requiredSentinel && txt.includes(requiredSentinel)) {
+        const isPureScriptJson =
+          info.complete && info.hasScriptKeys && strippedForJsonCheck.startsWith('{');
+        score = (isPureScriptJson ? 550 : 500) + Math.min(txt.length, 500000) / 1000000;
+      } else if (requiredSentinel && !info.hasScriptKeys) {
+        // While streaming a Markdown dossier before the sentinel arrives, prefer longer full-message text over tiny embedded JSON snippets
+        score = 150 + Math.min(txt.length, 500000) / 1000000;
+      } else if (info.complete && info.hasScriptKeys) {
+        const isPureJson =
+          strippedForJsonCheck.startsWith('{') && strippedForJsonCheck.endsWith('}');
+        score = (isPureJson ? 450 : 400) + Math.min(txt.length, 500000) / 1000000;
+      } else if (info.complete) {
+        score = 300 + Math.min(txt.length, 500000) / 1000000;
+      } else if (txt.includes('{') && txt.includes('"')) {
+        score = 200 + Math.min(txt.length, 500000) / 1000000;
+      } else {
+        score = 100;
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        bestText = txt;
+        bestComplete = info.complete;
+        bestHasScriptKeys = info.hasScriptKeys;
       }
     }
-    if (!isGenerating) {
-      const buttons = Array.from(document.querySelectorAll('button'));
-      for (const btn of buttons) {
-        if (!isVisible(btn)) continue;
-        const icon = btn.querySelector('mat-icon, .mat-icon, .google-symbols');
-        const iconTxt = (icon?.textContent || '').trim().toLowerCase();
-        if (iconTxt === 'stop' || iconTxt === 'stop_circle') {
+
+    // Strictly detect active generation without false-positives from idle .stop-icon children inside Send/Mic buttons or Neon overlays
+    let isGenerating = false;
+    if (provider === 'chatgpt') {
+      const stopEls = document.querySelectorAll(
+        'button[data-testid="stop-button"], button[aria-label*="Stop" i], button[aria-label*="停止"]'
+      );
+      for (const el of Array.from(stopEls)) {
+        if (isStopNodeStrictlyVisible(el) && !isNonStopActionLabel(el)) {
           isGenerating = true;
           break;
         }
       }
+    } else {
+      const scopes = ([
+        document.querySelector('input-area-v2'),
+        document.querySelector('.input-area-container'),
+        document.querySelector('main, [role="main"], chat-window'),
+      ].filter(Boolean) as ParentNode[]);
+      const searchRoots: ParentNode[] = scopes.length > 0 ? scopes : [document];
+
+      const explicitStopBtnSel =
+        'button[aria-label*="回答を停止"], button[aria-label*="生成を停止"], button[aria-label*="Stop response" i], button[aria-label*="停止"], button[aria-label*="Stop" i], button[mattooltip*="停止"], button[mattooltip*="Stop" i], button.stop-button, button.send-button.stop, button.stop';
+      const stopIconSel =
+        'mat-icon[fonticon="stop_circle"], mat-icon[fonticon="stop"], .stop-icon';
+
+      for (const scope of searchRoots) {
+        for (const btn of Array.from(scope.querySelectorAll(explicitStopBtnSel))) {
+          if (
+            isStopNodeStrictlyVisible(btn) &&
+            !isButtonDisabled(btn) &&
+            isStopButtonState(btn)
+          ) {
+            isGenerating = true;
+            break;
+          }
+        }
+        if (isGenerating) break;
+
+        for (const icon of Array.from(scope.querySelectorAll(stopIconSel))) {
+          if (!isStopNodeStrictlyVisible(icon)) continue;
+          const btn = icon.closest('button');
+          if (!btn || !isStopNodeStrictlyVisible(btn) || isButtonDisabled(btn)) continue;
+          if (isNonStopActionLabel(btn) || isMicOrVoiceButtonState(btn)) continue;
+          const aria = getButtonCombinedLabel(btn);
+          if (isStopButtonState(btn) || !aria) {
+            isGenerating = true;
+            break;
+          }
+        }
+        if (isGenerating) break;
+
+        for (const btn of Array.from(scope.querySelectorAll('button'))) {
+          if (!isStopNodeStrictlyVisible(btn) || isButtonDisabled(btn)) continue;
+          if (isNonStopActionLabel(btn) || isMicOrVoiceButtonState(btn)) continue;
+          const icon = btn.querySelector('mat-icon, .mat-icon, .google-symbols');
+          const iconTxt = String(icon?.getAttribute('fonticon') || icon?.textContent || '')
+            .trim()
+            .toLowerCase();
+          if (iconTxt === 'stop' || iconTxt === 'stop_circle') {
+            isGenerating = true;
+            break;
+          }
+        }
+        if (isGenerating) break;
+      }
+
+      if (!isGenerating && latestResponseContainer) {
+        const busy = latestResponseContainer.querySelector(
+          '[aria-busy="true"], .streaming, bard-avatar[aria-busy="true"], mat-progress-spinner, mat-progress-bar, [role="progressbar"]'
+        );
+        if (busy && isStopNodeStrictlyVisible(busy)) {
+          isGenerating = true;
+        }
+      }
     }
-    if (!isGenerating && latestResponseContainer) {
-      const busy = latestResponseContainer.querySelector(
-        '[aria-busy="true"], .streaming, bard-avatar[aria-busy="true"], mat-progress-spinner, mat-progress-bar, [role="progressbar"]'
+
+    let hasCompletionUi = false;
+    if (provider === 'chatgpt') {
+      const actionEls = document.querySelectorAll(
+        'button[data-testid="copy-turn-action-button"], button[data-testid="good-response-turn-action-button"]'
       );
-      if (busy && isVisible(busy)) {
+      for (const el of Array.from(actionEls)) {
+        if (isVisible(el)) {
+          hasCompletionUi = true;
+          break;
+        }
+      }
+    } else if (latestResponseContainer) {
+      // Gemini Neon keeps message-actions at opacity: 0 until mouse :hover in background tabs.
+      // Check DOM presence excluding display:none / visibility:hidden / [hidden] / [aria-hidden="true"].
+      const isActionUiMounted = (el: Element | null): boolean => {
+        if (!(el instanceof HTMLElement) || el.isConnected === false) return false;
+        if (el.getAttribute('aria-hidden') === 'true') return false;
+        if (el.classList.contains('hidden') || el.classList.contains('ng-hide')) return false;
+        if (el.closest('[hidden], [inert], [aria-hidden="true"], .hidden, .ng-hide')) return false;
+        const style = window.getComputedStyle(el);
+        return (
+          style.display !== 'none' &&
+          style.visibility !== 'hidden' &&
+          style.visibility !== 'collapse'
+        );
+      };
+      const completionSelectors = [
+        'message-actions button',
+        '.response-footer button',
+        'button[aria-label*="コピー"]',
+        'button[aria-label*="Copy" i]',
+        'button[aria-label*="高評価"]',
+        'button[aria-label*="Good response" i]',
+        'button[aria-label*="低評価"]',
+        'button[aria-label*="Bad response" i]',
+        'button[data-test-id*="copy"]',
+        'button[data-test-id*="thumb"]',
+      ];
+      for (const sel of completionSelectors) {
+        const els = Array.from(latestResponseContainer.querySelectorAll(sel));
+        if (els.some((el) => isActionUiMounted(el))) {
+          hasCompletionUi = true;
+          break;
+        }
+      }
+    }
+
+    let isThinking = false;
+    if (provider === 'gemini') {
+      const thoughtNodes = Array.from(
+        chatRoot.querySelectorAll(
+          'model-thoughts, thoughts-header, .thoughts-container, .thought-content, [data-test-id*="thought"], .thinking-container'
+        )
+      ).filter((el) => !el.closest(nonChatChromeSelector));
+      // Even when Gemini collapses .thought-content accordion (display:none) in background tabs,
+      // a mounted <model-thoughts> inside latestResponseContainer with no answer text yet means Thinking is active.
+      const hasActiveThought = thoughtNodes.some((el) => {
+        const txt = (el.textContent || '').trim();
+        if (txt.length > 0 && isVisible(el)) return true;
+        if (
+          latestResponseContainer &&
+          latestResponseContainer.contains(el) &&
+          el.tagName.toLowerCase() === 'model-thoughts'
+        ) {
+          return true;
+        }
+        return false;
+      });
+      if (hasActiveThought && !bestText && !hasCompletionUi) {
+        isThinking = true;
         isGenerating = true;
       }
     }
-  }
-
-  // Detect post-generation completion action buttons (thumbs up/down, copy, etc.)
-  let hasCompletionUi = false;
-  if (provider === 'chatgpt') {
-    const actionEls = document.querySelectorAll(
-      'button[data-testid="copy-turn-action-button"], button[data-testid="good-response-turn-action-button"]'
-    );
-    for (const el of Array.from(actionEls)) {
-      if (isVisible(el)) {
-        hasCompletionUi = true;
-        break;
-      }
-    }
-  } else if (latestResponseContainer) {
-    // Scope strictly to the active <model-response> container so copy/action buttons in
-    // notifications, background-task banners, or sidebars never trigger false completion.
-    const completionSelectors = [
-      'message-actions button',
-      '.response-footer button',
-      'button[aria-label*="コピー"]',
-      'button[aria-label*="Copy" i]',
-      'button[aria-label*="高評価"]',
-      'button[aria-label*="Good response" i]',
-      'button[aria-label*="低評価"]',
-      'button[aria-label*="Bad response" i]',
-    ];
-    for (const sel of completionSelectors) {
-      const els = Array.from(latestResponseContainer.querySelectorAll(sel));
-      if (els.some((el) => isVisible(el))) {
-        hasCompletionUi = true;
-        break;
-      }
-    }
-  }
-
-  // Detect active thinking/reasoning block (e.g., Gemini model-thoughts) so polling does not time out while thinking
-  let isThinking = false;
-  if (provider === 'gemini') {
-    const thoughtNodes = Array.from(
-      document.querySelectorAll(
-        'model-thoughts, .thoughts-container, .thought-content, [data-test-id*="thought"], .thinking-container'
-      )
-    );
-    const hasVisibleThought = thoughtNodes.some((el) => {
-      const txt = (el.textContent || '').trim();
-      return txt.length > 0 && isVisible(el);
-    });
-    if (hasVisibleThought && !bestText && !hasCompletionUi) {
+    if (!isThinking && isGenerating && !bestText) {
       isThinking = true;
-      isGenerating = true;
     }
-  }
-  if (!isThinking && isGenerating && !bestText) {
-    isThinking = true;
-  }
 
-  const hasChatPath = /\/(app|c)\/[a-zA-Z0-9_-]+/.test(window.location.pathname);
-  const debugInfo = `chatPath=${hasChatPath} mr=${hasModelResponse} count=${responseCount} gen=${isGenerating} think=${isThinking} ui=${hasCompletionUi}`;
+    let composerDraftLength = 0;
+    const composerSelectors =
+      provider === 'chatgpt'
+        ? ['#prompt-textarea', 'div[contenteditable="true"][id="prompt-textarea"]', 'textarea']
+        : [
+            'rich-textarea .ql-editor[contenteditable="true"]',
+            '.ql-editor[contenteditable="true"]',
+            'rich-textarea div[contenteditable="true"]',
+            'div[contenteditable="true"][role="textbox"]',
+          ];
+    for (const sel of composerSelectors) {
+      const el = document.querySelector<HTMLElement>(sel);
+      if (el && (provider !== 'gemini' || !el.closest(nonChatChromeSelector))) {
+        composerDraftLength =
+          el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement
+            ? el.value.replace(/\u200B/g, '').trim().length
+            : (el.textContent || '').replace(/\u200B/g, '').trim().length;
+        break;
+      }
+    }
 
-  return {
-    ok: true,
-    responseText: bestText,
-    hasCompleteJson: bestComplete,
-    hasScriptKeys: bestHasScriptKeys,
-    isGenerating,
-    isThinking,
-    hasCompletionUi,
-    responseCount,
-    hasModelResponse,
-    hasChatPath,
-    debugInfo,
-  };
+    let bannerHint = '';
+    if (!hasModelResponse && !isGenerating) {
+      const alertEl = document.querySelector(
+        'mat-dialog-container, [role="alertdialog"], snack-bar-container, simple-snack-bar, mat-snack-bar-container'
+      );
+      if (alertEl && isVisible(alertEl)) {
+        const rawAlert = (alertEl.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 72);
+        if (rawAlert) bannerHint = ` alert="${rawAlert}"`;
+      }
+    }
+    const hasChatPath = /\/(?:u\/\d+\/)?(?:app|c)\/[a-zA-Z0-9_-]+/.test(window.location.pathname);
+    const debugInfo = `chatPath=${hasChatPath} mr=${hasModelResponse} count=${responseCount} gen=${isGenerating} think=${isThinking} ui=${hasCompletionUi} draft=${composerDraftLength}${bannerHint}`;
+
+    return {
+      ok: true,
+      responseText: bestText,
+      hasCompleteJson: bestComplete,
+      hasScriptKeys: bestHasScriptKeys,
+      isGenerating,
+      isThinking,
+      hasCompletionUi,
+      responseCount,
+      hasModelResponse,
+      hasChatPath,
+      composerDraftLength,
+      debugInfo,
+    };
   } catch (err) {
     return {
       ok: false,
@@ -2250,6 +2833,7 @@ export interface WebSessionPollDecisionInput {
   pollState: WebSessionPollState;
   initialCount: number;
   requireScriptKeys: boolean;
+  requiredSentinel?: string;
   stablePolls: number;
   elapsedMs: number;
 }
@@ -2264,7 +2848,15 @@ export function evaluateWebSessionPollDecision(input: WebSessionPollDecisionInpu
   effectiveText: string;
   shouldAccept: boolean;
 } {
-  const { provider, pollState, initialCount, requireScriptKeys, stablePolls, elapsedMs } = input;
+  const {
+    provider,
+    pollState,
+    initialCount,
+    requireScriptKeys,
+    requiredSentinel,
+    stablePolls,
+    elapsedMs,
+  } = input;
   const rawTxt = pollState.responseText || '';
 
   // On a brand-new Gemini chat (/app), ignore stray fallback text before a <model-response> mounts
@@ -2283,31 +2875,72 @@ export function evaluateWebSessionPollDecision(input: WebSessionPollDecisionInpu
     return { effectiveText: '', shouldAccept: false };
   }
 
-  const meetsJsonRequirement =
-    pollState.hasCompleteJson && (!requireScriptKeys || Boolean(pollState.hasScriptKeys));
-
-  // Fast completion: valid balanced JSON (with required script keys when requested) + generation finished
-  if (meetsJsonRequirement && !pollState.isGenerating) {
-    if ((pollState.hasCompletionUi && stablePolls >= 1) || stablePolls >= 2) {
+  // 1. Explicit sentinel fast-accept (works for both Markdown and JSON)
+  if (requiredSentinel && rawTxt.includes(requiredSentinel)) {
+    if (!pollState.isGenerating && ((pollState.hasCompletionUi && stablePolls >= 1) || stablePolls >= 2)) {
+      return { effectiveText: rawTxt, shouldAccept: true };
+    }
+    if (stablePolls >= 5) {
       return { effectiveText: rawTxt, shouldAccept: true };
     }
   }
 
-  // Guard against false-positive isGenerating selector when complete JSON has stabilized
-  if (meetsJsonRequirement && stablePolls >= 5) {
-    return { effectiveText: rawTxt, shouldAccept: true };
+  const meetsJsonRequirement =
+    pollState.hasCompleteJson && (!requireScriptKeys || Boolean(pollState.hasScriptKeys));
+
+  // 2. Self-delimiting valid JSON fast-completion (never blocked if LLM omitted an optional trailing sentinel)
+  if (meetsJsonRequirement && (!requiredSentinel || requireScriptKeys)) {
+    if (!pollState.isGenerating && ((pollState.hasCompletionUi && stablePolls >= 1) || stablePolls >= 2)) {
+      return { effectiveText: rawTxt, shouldAccept: true };
+    }
+    if (stablePolls >= 5) {
+      return { effectiveText: rawTxt, shouldAccept: true };
+    }
   }
 
-  const hasScriptKeywordHint = rawTxt.includes('"chapters"') || rawTxt.includes('"turns"');
+  // If caller explicitly demanded a Markdown sentinel (requireScriptKeys === false), give streaming time before falling back
+  if (requiredSentinel && !requireScriptKeys && !rawTxt.includes(requiredSentinel)) {
+    if (pollState.isGenerating && stablePolls < 14) {
+      return { effectiveText: rawTxt, shouldAccept: false };
+    }
+    if (!pollState.isGenerating && elapsedMs < 20_000 && stablePolls < 6) {
+      return { effectiveText: rawTxt, shouldAccept: false };
+    }
+  }
+
+  const hasScriptKeywordHint =
+    rawTxt.includes('"chapters"') ||
+    rawTxt.includes('"turns"') ||
+    (rawTxt.includes('"scenes"') && rawTxt.includes('"beats"'));
   const hasActualResponseContainer = pollState.hasModelResponse !== false;
 
-  // Fallback when response is not strict JSON (e.g. minor syntax quirk repairable by json-repair)
-  if (!pollState.isGenerating && rawTxt.includes('{') && rawTxt.includes('}')) {
-    if (!requireScriptKeys || pollState.hasScriptKeys || hasScriptKeywordHint) {
-      if ((pollState.hasCompletionUi && stablePolls >= 3) || stablePolls >= 12) {
+  // 3. Non-script mode (Markdown dossier / plain text / generic digest):
+  //    Accept cleanly regardless of whether braces ({ / }) or hover-only completion UI exist!
+  if (!requireScriptKeys) {
+    if (!pollState.isGenerating) {
+      const neededStable = requiredSentinel ? (pollState.hasCompletionUi ? 5 : 7) : pollState.hasCompletionUi ? 2 : 5;
+      if (hasActualResponseContainer && rawTxt.trim().length >= 40 && stablePolls >= neededStable) {
         return { effectiveText: rawTxt, shouldAccept: true };
       }
-    } else if (hasActualResponseContainer && elapsedMs >= 30_000) {
+      if (pollState.hasCompletionUi && stablePolls >= 4) {
+        return { effectiveText: rawTxt, shouldAccept: true };
+      }
+    } else if (hasActualResponseContainer && rawTxt.trim().length >= 120 && elapsedMs >= 30_000 && stablePolls >= 14) {
+      // Escape hatch against stuck/false-positive isGenerating after 21s of zero text change
+      return { effectiveText: rawTxt, shouldAccept: true };
+    }
+  }
+
+  // 4. Script JSON fallback when strict JSON.parse failed (minor syntax quirk repairable by json-repair)
+  if (rawTxt.includes('{') && rawTxt.includes('}')) {
+    if (pollState.hasScriptKeys || hasScriptKeywordHint) {
+      if (!pollState.isGenerating && ((pollState.hasCompletionUi && stablePolls >= 3) || stablePolls >= 6)) {
+        return { effectiveText: rawTxt, shouldAccept: true };
+      }
+      if (pollState.isGenerating && stablePolls >= 14) {
+        return { effectiveText: rawTxt, shouldAccept: true };
+      }
+    } else if (!pollState.isGenerating && hasActualResponseContainer && elapsedMs >= 30_000) {
       // Unrelated JSON/braces without script keys: wait longer so transient status/tool cards
       // never abort a podcast script that is still starting or thinking.
       if (
@@ -2319,13 +2952,9 @@ export function evaluateWebSessionPollDecision(input: WebSessionPollDecisionInpu
     }
   }
 
-  // Plain prose fallback (no JSON braces at all)
-  if (!pollState.isGenerating && pollState.hasCompletionUi && !rawTxt.includes('{')) {
-    if (!requireScriptKeys) {
-      if (stablePolls >= 4) {
-        return { effectiveText: rawTxt, shouldAccept: true };
-      }
-    } else if (hasActualResponseContainer && elapsedMs >= 30_000 && stablePolls >= 12) {
+  // 5. Plain prose fallback when requireScriptKeys was true (lets caller produce a clear JSON parse error rather than a 6-min hang)
+  if (!pollState.isGenerating && hasActualResponseContainer && elapsedMs >= 30_000) {
+    if ((pollState.hasCompletionUi && stablePolls >= 10) || (elapsedMs >= 60_000 && stablePolls >= 16)) {
       return { effectiveText: rawTxt, shouldAccept: true };
     }
   }
@@ -2345,7 +2974,105 @@ export async function runPromptViaWebSession(
   const targetUrl =
     provider === 'chatgpt' ? 'https://chatgpt.com/' : 'https://gemini.google.com/app';
 
+  const runMainWorldGeminiSubmitNudge = async (targetTabId: number): Promise<boolean> => {
+    if (provider !== 'gemini') return false;
+    try {
+      const execRes = await chrome.scripting.executeScript({
+        target: { tabId: targetTabId },
+        world: 'MAIN',
+        func: async () => {
+          const waitMs = (ms: number) => new Promise((r) => setTimeout(r, ms));
+          try {
+            const g = globalThis as unknown as {
+              __geminiPermissionsPageBridge?: { pulse?: () => void };
+              ng?: { getComponent?: (el: Element) => Record<string, unknown> | null };
+            };
+            g.__geminiPermissionsPageBridge?.pulse?.();
+            const editor = document.querySelector<HTMLElement>(
+              'rich-textarea .ql-editor[contenteditable="true"], .ql-editor[contenteditable="true"]'
+            );
+            if (!editor) return false;
+            const text = (editor.innerText || editor.textContent || '').replace(/\u200B/g, '').trim();
+            if (!text) return true;
+
+            // Sync MAIN-world Quill instance if attached to .ql-container
+            const qlContainer = editor.closest('.ql-container') as
+              | (HTMLElement & { __quill?: { update?: (source?: string) => void } })
+              | null;
+            qlContainer?.__quill?.update?.('user');
+
+            editor.focus();
+            editor.dispatchEvent(
+              new InputEvent('input', {
+                bubbles: true,
+                composed: true,
+                cancelable: false,
+                inputType: 'insertFromPaste',
+                data: text,
+              })
+            );
+            await waitMs(120);
+
+            const scope =
+              document.querySelector('input-area-v2, .input-area-container, main') || document;
+            const btns = Array.from(
+              scope.querySelectorAll<HTMLButtonElement>(
+                'button.send-button, button[aria-label*="プロンプトを送信"], button[aria-label*="送信"], button[aria-label*="Send" i]'
+              )
+            );
+            for (const btn of btns) {
+              const label = `${btn.getAttribute('aria-label') || ''} ${btn.getAttribute('mattooltip') || ''}`;
+              if (
+                btn.disabled ||
+                btn.getAttribute('aria-disabled') === 'true' ||
+                btn.classList.contains('disabled') ||
+                btn.classList.contains('mat-mdc-button-disabled') ||
+                /(?:音声|マイク|mic|voice|live|停止|stop)/i.test(label)
+              ) {
+                continue;
+              }
+              btn.click();
+              await waitMs(250);
+              const afterLen = (editor.innerText || editor.textContent || '')
+                .replace(/\u200B/g, '')
+                .trim().length;
+              if (afterLen < Math.floor(text.length * 0.25)) return true;
+            }
+
+            // Fallback: Enter key in MAIN world
+            editor.dispatchEvent(
+              new KeyboardEvent('keydown', {
+                key: 'Enter',
+                code: 'Enter',
+                keyCode: 13,
+                which: 13,
+                bubbles: true,
+                cancelable: true,
+                composed: true,
+              })
+            );
+            await waitMs(250);
+            const finalLen = (editor.innerText || editor.textContent || '')
+              .replace(/\u200B/g, '')
+              .trim().length;
+            return finalLen < Math.floor(text.length * 0.25);
+          } catch {
+            return false;
+          }
+        },
+      });
+      return Boolean(execRes?.[0]?.result);
+    } catch {
+      return false;
+    }
+  };
+
   options?.onProgress?.('タブを開いています...');
+  const prevActiveTabs = await chrome.tabs
+    .query({ active: true, currentWindow: true })
+    .catch(() => []);
+  const prevActiveTabId = prevActiveTabs?.[0]?.id;
+
   const tab = await chrome.tabs.create({ url: targetUrl, active: false });
   if (!tab.id) {
     throw new Error('バックグラウンドタブの作成に失敗しました。');
@@ -2367,6 +3094,14 @@ export async function runPromptViaWebSession(
       throw new Error(submitPayload?.error || 'Webセッションへのプロンプト送信に失敗しました。');
     }
 
+    // If Isolated-World submit returned unverified on Gemini, immediately nudge MAIN-world Quill/Zone.js
+    if (!submitPayload.submitVerified && provider === 'gemini') {
+      const nudged = await runMainWorldGeminiSubmitNudge(tab.id);
+      if (nudged) {
+        submitPayload.submitVerified = true;
+      }
+    }
+
     // Poll from the Service Worker (immune to background-tab setTimeout throttling and long-pending executeScript)
     const POLL_INTERVAL_MS = 1500;
     const TOTAL_TIMEOUT_MS = 360_000;
@@ -2380,6 +3115,9 @@ export async function runPromptViaWebSession(
     let responseText = '';
     let everSawGeneratingOrThinking = false;
     let lastDebugInfo = '';
+    let recoverySubmitAttempted = false;
+    let foregroundRescueAttempted = false;
+    const minUnsentDraftChars = Math.min(24, Math.max(8, Math.floor(prompt.trim().length * 0.4)));
 
     while (Date.now() - startTime < TOTAL_TIMEOUT_MS) {
       await sleep(POLL_INTERVAL_MS);
@@ -2396,7 +3134,12 @@ export async function runPromptViaWebSession(
         const pollExec = await chrome.scripting.executeScript({
           target: { tabId: tab.id },
           func: runDomReadWebSessionState,
-          args: [provider, submitPayload.initialCount, submitPayload.initialLastText],
+          args: [
+            provider,
+            submitPayload.initialCount,
+            submitPayload.initialLastText,
+            options?.requiredSentinel || '',
+          ],
         });
         pollState = pollExec?.[0]?.result;
         consecutiveScriptErrors = 0;
@@ -2420,11 +3163,102 @@ export async function runPromptViaWebSession(
         everSawGeneratingOrThinking = true;
       }
 
+      const draftStillSittingInComposer =
+        !pollState.hasChatPath &&
+        !pollState.hasModelResponse &&
+        pollState.responseCount <= submitPayload.initialCount &&
+        !pollState.isGenerating &&
+        !pollState.isThinking &&
+        (pollState.composerDraftLength ?? 0) >= minUnsentDraftChars;
+
+      // Tier-2 Cold background-tab recovery (7.5s): re-hydrate + MAIN-world Quill/Zone.js nudge
+      if (!recoverySubmitAttempted && elapsedMs >= 7_500 && draftStillSittingInComposer) {
+        recoverySubmitAttempted = true;
+        options?.onProgress?.('バックグラウンド送信を再試行中...');
+        try {
+          const nudged = await runMainWorldGeminiSubmitNudge(tab.id);
+          if (nudged) {
+            submitPayload.submitVerified = true;
+          } else {
+            const retryExec = await chrome.scripting.executeScript({
+              target: { tabId: tab.id },
+              func: runDomSubmitPromptInWebSession,
+              args: [provider, prompt],
+            });
+            const retryPayload = retryExec?.[0]?.result;
+            if (retryPayload?.ok) {
+              submitPayload.submitMethod = retryPayload.submitMethod ?? submitPayload.submitMethod;
+              submitPayload.submitVerified =
+                Boolean(retryPayload.submitVerified) || Boolean(submitPayload.submitVerified);
+            }
+            if (!submitPayload.submitVerified) {
+              const nudgedAfter = await runMainWorldGeminiSubmitNudge(tab.id);
+              if (nudgedAfter) submitPayload.submitVerified = true;
+            }
+          }
+        } catch {
+          // Continue polling
+        }
+        continue;
+      }
+
+      // Tier-3 Foreground compositor wakeup rescue (16s): if background tab occlusion still blocked submission,
+      // briefly focus the tab for 900ms to flush Blink compositor/Quill/Zone.js, click Send, and restore user's tab.
+      if (
+        recoverySubmitAttempted &&
+        !foregroundRescueAttempted &&
+        elapsedMs >= 16_000 &&
+        draftStillSittingInComposer
+      ) {
+        foregroundRescueAttempted = true;
+        options?.onProgress?.('タブを起床させて送信を完了しています...');
+        try {
+          await chrome.tabs.update(tab.id, { active: true }).catch(() => {});
+          await sleep(450);
+          const nudgedFg = await runMainWorldGeminiSubmitNudge(tab.id);
+          if (nudgedFg) {
+            submitPayload.submitVerified = true;
+          } else {
+            const fgExec = await chrome.scripting.executeScript({
+              target: { tabId: tab.id },
+              func: runDomSubmitPromptInWebSession,
+              args: [provider, prompt],
+            });
+            const fgPayload = fgExec?.[0]?.result;
+            if (fgPayload?.ok && fgPayload.submitVerified) {
+              submitPayload.submitVerified = true;
+            }
+          }
+          await sleep(350);
+        } catch {
+          // Ignore
+        } finally {
+          if (typeof prevActiveTabId === 'number' && prevActiveTabId !== tab.id) {
+            await chrome.tabs.update(prevActiveTabId, { active: true }).catch(() => {});
+          }
+        }
+        continue;
+      }
+
+      if (foregroundRescueAttempted && elapsedMs >= 32_000 && draftStillSittingInComposer) {
+        const diag = [
+          `method=${submitPayload.submitMethod ?? 'unknown'}`,
+          `verified=${String(submitPayload.submitVerified ?? false)}`,
+          lastDebugInfo,
+        ]
+          .filter(Boolean)
+          .join(', ');
+        throw new Error(
+          `Webセッションの入力欄からプロンプトを送信できませんでした（モデル利用上限や確認表示をご確認ください${diag ? ` / ${diag}` : ''}）。`
+        );
+      }
+
       const preCheck = evaluateWebSessionPollDecision({
         provider,
         pollState,
         initialCount: submitPayload.initialCount,
         requireScriptKeys: Boolean(options?.requireScriptKeys),
+        requiredSentinel: options?.requiredSentinel,
         stablePolls,
         elapsedMs,
       });
@@ -2473,6 +3307,7 @@ export async function runPromptViaWebSession(
         pollState,
         initialCount: submitPayload.initialCount,
         requireScriptKeys: Boolean(options?.requireScriptKeys),
+        requiredSentinel: options?.requiredSentinel,
         stablePolls,
         elapsedMs,
       });
@@ -2483,11 +3318,22 @@ export async function runPromptViaWebSession(
     }
 
     if (!responseText) {
-      // If we timed out with a complete JSON already in hand, still use it rather than discarding
-      if (lastText && lastText.includes('{') && lastText.includes('}')) {
-        responseText = lastText;
+      const trimmedLast = (lastText || '').trim();
+      const canSalvageJson = Boolean(options?.requireScriptKeys) && trimmedLast.includes('{') && trimmedLast.length >= 120;
+      const canSalvageText = !options?.requireScriptKeys && trimmedLast.length >= 80;
+      if (canSalvageJson || canSalvageText) {
+        responseText = trimmedLast;
       } else {
-        throw new Error('Webセッションからの応答待機がタイムアウトしました。');
+        const diag = [
+          `len=${trimmedLast.length}`,
+          `stable=${stablePolls}`,
+          lastDebugInfo,
+        ]
+          .filter(Boolean)
+          .join(', ');
+        throw new Error(
+          `Webセッションからの応答待機がタイムアウトしました（${diag}）。`
+        );
       }
     }
 

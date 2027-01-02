@@ -21,6 +21,7 @@ import {
   type FeedItem,
   type PlaybackState,
   type PodcastEpisode,
+  type ReadableTabSummary,
   type SidePanelScope,
   type SourceId,
   type TabGroupSummary,
@@ -37,6 +38,11 @@ import type {
   PublishPipelineStatus,
   RuntimeRequest,
 } from '../../shared/messages';
+import {
+  isFatalPaidApiError,
+  MAX_PAID_CALLS_PER_JOB,
+  withPaidApiJobBudget,
+} from '../../shared/api-budget-guard';
 import { DATA_CONSENT_KEY, DATA_CONSENT_REQUIRED, hasDataConsent, requireDataConsent } from '../../shared/data-consent';
 import { canReadPage, matchesPassiveSite, toOriginPattern } from '../../shared/permissions';
 import {
@@ -58,13 +64,29 @@ import {
   type RecentTopicDigest,
 } from '../../providers/prompt-builder';
 import {
+  generateMarkdownWithGemini,
   generateScriptWithGemini,
   synthesizeChapterWithGeminiTts,
 } from '../../providers/gemini-api';
 import {
+  generateMarkdownWithOpenAI,
   generateScriptWithOpenAI,
   synthesizeChapterWithOpenAITts,
 } from '../../providers/openai-api';
+import {
+  buildDossierMarkdownFromScript,
+  buildSinglePassDeepDivePrompt,
+  buildStage2RepairPrompt,
+  parseAndValidateSceneScriptResponse,
+} from '../../deep-dive/prompts';
+import {
+  SAMPLE_DEEP_DIVE_DOSSIER,
+  buildDeepDiveYoutubeDescription,
+  convertSceneScriptToPodcastChapters,
+  createSampleDeepDiveScript,
+  hydrateSceneScriptTiming,
+  validateSceneScript,
+} from '../../deep-dive/scene-script';
 import {
   AGENTCAST_NOTEBOOK_NAME,
   generateScriptViaWebSession,
@@ -193,11 +215,17 @@ void getSettings()
   });
 
 // Guard Dev Auto-Reloader during playback, generation, resynthesis, and digest jobs!
+let isDeepDiveRunning = false;
+let currentDeepDiveMessage = '';
+let currentDeepDiveProgress: number | null = null;
+let lastDeepDiveError = '';
+
 startDevAutoReloader(
   () =>
     latestPlaybackState.isPlaying ||
     isJobRunning ||
     isResynthRunning ||
+    isDeepDiveRunning ||
     digestInProgress.size > 0
 );
 
@@ -220,7 +248,10 @@ async function cleanupStaleEpisodes(deleteStale = false): Promise<number> {
     const lastTouch = Date.parse(ep.updatedAt || ep.createdAt) || 0;
     const isActiveResynthTarget = isResynthRunning && activeResynthEpisodeId === ep.id;
     const isOrphaned =
-      !isJobRunning && !isActiveResynthTarget && (deleteStale || now - lastTouch > 150_000);
+      !isJobRunning &&
+      !isDeepDiveRunning &&
+      !isActiveResynthTarget &&
+      (deleteStale || now - lastTouch > 150_000);
     if (!isOrphaned) continue;
 
     if (deleteStale || ep.chapters.length === 0) {
@@ -243,11 +274,13 @@ async function cleanupStaleEpisodes(deleteStale = false): Promise<number> {
 }
 
 async function deleteEpisodeById(episodeId: string): Promise<void> {
-  await db.transaction('rw', db.episodes, db.chapterAudio, async () => {
+  await db.transaction('rw', db.episodes, db.chapterAudio, db.deepDiveScripts, async () => {
     await db.episodes.delete(episodeId);
     await db.chapterAudio.where('episodeId').equals(episodeId).delete();
+    await db.deepDiveScripts.delete(episodeId);
   });
   broadcastEvent({ type: 'EPISODES_UPDATED' });
+  broadcastEvent({ type: 'DEEP_DIVE_UPDATED' });
 }
 
 // Run orphan cleanup shortly after Service Worker startup
@@ -1186,6 +1219,7 @@ async function generateEpisodeFromItems(
   broadcastEvent({ type: 'EPISODES_UPDATED', episodeId });
 
   try {
+    return await withPaidApiJobBudget('podcast-generate', MAX_PAID_CALLS_PER_JOB, async () => {
     let generated: { title: string; subtitle: string; chapters: PodcastEpisode['chapters'] };
 
     await requireDataConsent();
@@ -1232,9 +1266,13 @@ async function generateEpisodeFromItems(
       let autoPlayTriggered = false;
       let totalTtsElapsedSec = 0;
       let completedTtsChapters = 0;
+      let consecutiveTtsFailures = 0;
 
       for (let i = 0; i < episodeWithScript.chapters.length; i++) {
         await requireDataConsent();
+        if (i > 0) {
+          await sleep(600);
+        }
         const ch = episodeWithScript.chapters[i];
         const avgSec =
           completedTtsChapters > 0
@@ -1268,6 +1306,7 @@ async function generateEpisodeFromItems(
 
           totalTtsElapsedSec += Math.max(1, (Date.now() - chStart) / 1000);
           completedTtsChapters++;
+          consecutiveTtsFailures = 0;
 
           await db.chapterAudio.put({
             chapterKey: makeChapterKey(episodeId, i),
@@ -1298,7 +1337,14 @@ async function generateEpisodeFromItems(
             await playEpisodeInOffscreen(episodeWithScript, 0, settings.playbackRate);
           }
         } catch (ttsErr) {
+          consecutiveTtsFailures += 1;
           console.warn(`[agentCast] Chapter ${i} TTS fallback to Web Speech:`, ttsErr);
+          if (isFatalPaidApiError(ttsErr) || consecutiveTtsFailures >= 2) {
+            console.warn(
+              `[agentCast Billing Guard] Halting remaining podcast TTS chapters at Ch.${i + 1} to protect API quota/billing.`
+            );
+            break;
+          }
         }
       }
 
@@ -1321,6 +1367,7 @@ async function generateEpisodeFromItems(
       console.warn('[agentCast] Auto-publish after generate failed:', err);
     });
     return episodeWithScript;
+    });
   } catch (err) {
     // Delete empty placeholder so "番組台本を構成中..." zombies never pile up in the episode picker
     await deleteEpisodeById(episodeId);
@@ -1408,10 +1455,15 @@ async function resynthesizeEpisodeAudio(options: {
     let successCount = 0;
     let firstError: string | null = null;
     let autoPlayTriggered = false;
+    let consecutiveTtsFailures = 0;
     const overwrittenIndices = new Set<number>();
 
+    await withPaidApiJobBudget('podcast-resynthesize', MAX_PAID_CALLS_PER_JOB, async () => {
     for (let i = 0; i < workingEpisode.chapters.length; i++) {
       await requireDataConsent();
+      if (i > 0) {
+        await sleep(600);
+      }
       const ch = workingEpisode.chapters[i];
       const progressText = `${labels.ttsEngineLabel} でチャプター ${i + 1}/${workingEpisode.chapters.length}「${ch.title.slice(0, 20)}」を再合成中...`;
       workingEpisode.statusDetail = progressText;
@@ -1450,18 +1502,25 @@ async function resynthesizeEpisodeAudio(options: {
         await db.episodes.put({ ...workingEpisode });
         broadcastEvent({ type: 'EPISODES_UPDATED', episodeId: targetEpisodeId });
         successCount += 1;
+        consecutiveTtsFailures = 0;
 
         if (i === 0 && !autoPlayTriggered && !latestPlaybackState.isPlaying) {
           autoPlayTriggered = true;
           await playEpisodeInOffscreen(workingEpisode, 0, effectiveSettings.playbackRate);
         }
       } catch (ttsErr) {
+        consecutiveTtsFailures += 1;
         const msg = ttsErr instanceof Error ? ttsErr.message : String(ttsErr);
         if (!firstError) firstError = msg;
         warnings.push(`Ch.${i + 1}: ${msg}`);
         console.warn(`[agentCast] Resynthesize chapter ${i} failed:`, ttsErr);
+        if (isFatalPaidApiError(ttsErr) || consecutiveTtsFailures >= 2) {
+          warnings.push('課金・クォータ保護のため、残りのチャプターのAPI呼び出しを自動停止しました。');
+          break;
+        }
       }
     }
+    });
 
     if (successCount === 0) {
       if (mode === 'duplicate') {
@@ -1565,30 +1624,33 @@ async function ingestRadarCandidates(): Promise<FeedItem[]> {
 function buildDigestLlmRunner(settings: ExtensionSettings): DigestLlmRunner | null {
   const hasGemini = Boolean(settings.geminiApiKey.trim());
   const hasOpenAI = Boolean(settings.openaiApiKey.trim());
-  const gemini: DigestLlmRunner = async (prompt, opts) => {
-    await requireDataConsent();
-    return generateTextWithGemini(
-      prompt,
-      settings,
-      opts.useVideoInput && opts.videoUrl ? [{ fileData: { fileUri: opts.videoUrl } }] : []
-    );
-  };
-  const openai: DigestLlmRunner = async (prompt) => {
-    await requireDataConsent();
-    return generateTextWithOpenAI(prompt, settings);
-  };
 
-  if (settings.aiMode === 'gemini_api' && hasGemini) return gemini;
-  if (settings.aiMode === 'openai_api' && hasOpenAI) return openai;
-  if (settings.aiMode === 'web_chatgpt' || settings.aiMode === 'web_gemini') {
-    if (hasGemini) return gemini; // API is faster than driving a web tab per video
-    if (__AGENTCAST_TARGET__ === 'main') {
-      const provider = settings.aiMode === 'web_chatgpt' ? 'chatgpt' : 'gemini';
-      return (prompt) => runPromptViaWebSession(provider, prompt);
-    }
+  // Strictly obey aiMode: NEVER silently use a TTS-only Gemini/OpenAI API key for paid LLM/video calls
+  // when the user configured Web Session mode (web_gemini / web_chatgpt).
+  if (settings.aiMode === 'gemini_api') {
+    if (!hasGemini) return null;
+    return async (prompt, opts) => {
+      await requireDataConsent();
+      return generateTextWithGemini(
+        prompt,
+        settings,
+        opts.useVideoInput && opts.videoUrl ? [{ fileData: { fileUri: opts.videoUrl } }] : []
+      );
+    };
   }
-  if (hasGemini) return gemini;
-  if (hasOpenAI) return openai;
+
+  if (settings.aiMode === 'openai_api') {
+    if (!hasOpenAI) return null;
+    return async (prompt) => {
+      await requireDataConsent();
+      return generateTextWithOpenAI(prompt, settings);
+    };
+  }
+
+  if (__AGENTCAST_TARGET__ === 'main') {
+    const provider = settings.aiMode === 'web_chatgpt' ? 'chatgpt' : 'gemini';
+    return (prompt) => runPromptViaWebSession(provider, prompt);
+  }
   return null;
 }
 
@@ -1613,14 +1675,16 @@ function startVideoDigest(videoUrl: string, force = false): string {
       if (DATA_CONSENT_REQUIRED && !(await canReadPage('https://www.youtube.com/'))) {
         throw new Error('YouTube へのアクセスを許可してください。');
       }
-      const digest = await summarizeYouTubeVideo(
-        videoUrl,
-        settings,
-        buildDigestLlmRunner(settings),
-        (message) => {
-          digestInProgress.set(videoId, message);
-          broadcastEvent({ type: 'VIDEO_DIGEST_PROGRESS', videoId, message });
-        }
+      const digest = await withPaidApiJobBudget('video-digest', 2, () =>
+        summarizeYouTubeVideo(
+          videoUrl,
+          settings,
+          buildDigestLlmRunner(settings),
+          (message) => {
+            digestInProgress.set(videoId, message);
+            broadcastEvent({ type: 'VIDEO_DIGEST_PROGRESS', videoId, message });
+          }
+        )
       );
       await db.videoDigests.put(digest);
       broadcastEvent({ type: 'VIDEO_DIGEST_UPDATED', videoId });
@@ -1663,6 +1727,7 @@ const dataOperations = new Set<RuntimeRequest['type']>([
   'CLEAR_PENDING_PUBLISH_JOB', 'RADAR_CHECK', 'RADAR_IMPORT_YOUTUBE_SUBS',
   'RADAR_IMPORT_X_FOLLOWING', 'RADAR_ADD_TARGET', 'RADAR_GENERATE_EPISODE',
   'SUMMARIZE_YOUTUBE_VIDEO', 'SUMMARIZE_ACTIVE_YOUTUBE_TAB', 'ORGANIZE_GEMINI_NOTEBOOK',
+  'LIST_READABLE_TABS', 'START_DEEP_DIVE_GENERATION', 'SAVE_DEEP_DIVE_SCENESCRIPT', 'SYNTHESIZE_DEEP_DIVE_AUDIO',
 ]);
 
 chrome.runtime.onMessage.addListener((message: RuntimeRequest, sender, sendResponse) => {
@@ -2317,6 +2382,88 @@ function handleRequest(
       })();
       return true;
 
+    case 'OPEN_DEEP_DIVE_TAB':
+      void openOrFocusDeepDiveTab({
+        episodeId: message.episodeId,
+        seedTabId: message.seedTabId,
+        keyword: message.keyword,
+      })
+        .then((tabId) => sendResponse({ ok: true, tabId }))
+        .catch((err: unknown) =>
+          sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) })
+        );
+      return true;
+
+    case 'LIST_READABLE_TABS':
+      void listReadableBrowserTabs()
+        .then((tabs) => sendResponse({ ok: true, tabs }))
+        .catch((err: unknown) =>
+          sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) })
+        );
+      return true;
+
+    case 'GET_DEEP_DIVE_JOB_STATUS':
+      sendResponse({
+        ok: true,
+        isRunning: isDeepDiveRunning,
+        message: currentDeepDiveMessage,
+        progressPercent: currentDeepDiveProgress,
+        lastError: lastDeepDiveError,
+      });
+      return false;
+
+    case 'CREATE_DEMO_DEEP_DIVE':
+      void createDemoDeepDiveEpisode()
+        .then((res) => sendResponse({ ok: true, ...res }))
+        .catch((err: unknown) =>
+          sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) })
+        );
+      return true;
+
+    case 'SAVE_DEEP_DIVE_SCENESCRIPT':
+      void saveEditedDeepDiveSceneScript(message.episodeId, message.sceneScript)
+        .then((res) => sendResponse({ ok: true, ...res }))
+        .catch((err: unknown) =>
+          sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) })
+        );
+      return true;
+
+    case 'START_DEEP_DIVE_GENERATION':
+      if (isDeepDiveRunning || isJobRunning) {
+        sendResponse({
+          ok: false,
+          error: '現在別の生成ジョブが実行中です。完了までお待ちください。',
+        });
+        return false;
+      }
+      if (!message.keyword || !message.keyword.trim()) {
+        sendResponse({ ok: false, error: '調査キーワードを入力してください。' });
+        return false;
+      }
+      sendResponse({ ok: true, started: true });
+      void runDeepDiveBackgroundJob({
+        keyword: message.keyword.trim(),
+        focusAngle: message.focusAngle?.trim(),
+        seedTabId: message.seedTabId,
+      });
+      return false;
+
+    case 'SYNTHESIZE_DEEP_DIVE_AUDIO':
+      if (isDeepDiveRunning || isJobRunning || isResynthRunning) {
+        sendResponse({
+          ok: false,
+          error: '現在別の生成・音声合成ジョブが実行中です。完了までお待ちください。',
+        });
+        return false;
+      }
+      if (!message.episodeId || !message.episodeId.trim()) {
+        sendResponse({ ok: false, error: '対象の Deep Dive エピソードIDが指定されていません。' });
+        return false;
+      }
+      sendResponse({ ok: true, started: true });
+      void runDeepDiveAudioSynthesisJob(message.episodeId.trim());
+      return false;
+
     default:
       return false;
   }
@@ -2468,6 +2615,25 @@ async function launchPublishPlatformStep(platform: 'youtube' | 'x'): Promise<voi
   if (platform === 'youtube') {
     const targetUrl = buildYouTubeStudioUploadUrl(settings.publish.youtubeChannelIdOrUrl);
     const ytMeta = buildYouTubeMetadata(episode, settings.publish);
+    const ddRecord =
+      episode.episodeKind === 'deep_dive' ? await db.deepDiveScripts.get(episodeId) : undefined;
+    const ytDescription = ddRecord
+      ? [
+          buildDeepDiveYoutubeDescription(ddRecord.sceneScript),
+          (settings.publish.youtubeHashtags || '').trim(),
+        ]
+          .filter(Boolean)
+          .join('\n\n')
+          .slice(0, 4900)
+      : ytMeta.description;
+    const targetPlaylist =
+      episode.episodeKind === 'deep_dive'
+        ? (
+            settings.publish.youtubeDeepDivePlaylistName ||
+            settings.publish.youtubePodcastName ||
+            ''
+          ).trim() || undefined
+        : (settings.publish.youtubePodcastName || '').trim() || undefined;
     publishPipeline.message = 'YouTube Studio を開いて自動公開を開始しています...';
     broadcastPublishStatus();
 
@@ -2478,12 +2644,12 @@ async function launchPublishPlatformStep(platform: 'youtube' | 'x'): Promise<voi
       platform: 'youtube',
       targetUrl,
       title: ytMeta.title,
-      description: ytMeta.description,
+      description: ytDescription,
       postText: '',
       threadReplyText: '',
       visibility: settings.publish.youtubeDefaultVisibility,
       channelName: settings.publish.youtubeChannelName,
-      podcastPlaylistName: (settings.publish.youtubePodcastName || '').trim() || undefined,
+      podcastPlaylistName: targetPlaylist,
       autoSubmit: publishPipeline.autoSubmit,
       fileName: publishPipeline.fileName,
       mimeType: 'video/mp4',
@@ -2598,8 +2764,9 @@ async function startAutoPublishPipeline(
   const isYtToXAutoLink = ordered.includes('youtube') && ordered.includes('x');
   const hasAudio = episode.chapters.some((c) => c.hasAudioBlob);
   const xNeedsVideo = shouldAttachVideoToXPost(settings.publish, { isYtToXAutoLink });
+  const canRenderVideo = hasAudio || episode.episodeKind === 'deep_dive';
   const needsVideo =
-    hasAudio && (ordered.includes('youtube') || (ordered.includes('x') && xNeedsVideo));
+    canRenderVideo && (ordered.includes('youtube') || (ordered.includes('x') && xNeedsVideo));
 
   publishPipeline.running = true;
   publishPipeline.episodeId = episodeId;
@@ -2963,4 +3130,672 @@ async function startOpenAiKeySetup(): Promise<number | undefined> {
   })();
 
   return tabId;
+}
+
+
+// ---------------------------------------------------------------------------
+// Deep Dive Technical Video Studio Orchestration (v0.11.0)
+// ---------------------------------------------------------------------------
+
+function updateDeepDiveProgress(message: string, progressPercent: number | null): void {
+  currentDeepDiveMessage = message;
+  currentDeepDiveProgress = progressPercent;
+  broadcastEvent({
+    type: 'DEEP_DIVE_PROGRESS',
+    isRunning: isDeepDiveRunning,
+    message,
+    progressPercent,
+  });
+}
+
+async function openOrFocusDeepDiveTab(opts: {
+  episodeId?: string;
+  seedTabId?: number;
+  keyword?: string;
+}): Promise<number | undefined> {
+  const baseUrl = chrome.runtime.getURL('deepdive.html');
+  const params = new URLSearchParams();
+  if (opts.episodeId) params.set('episodeId', opts.episodeId);
+  if (typeof opts.seedTabId === 'number') params.set('seedTabId', String(opts.seedTabId));
+  if (opts.keyword) params.set('keyword', opts.keyword);
+  const fullUrl = params.toString() ? `${baseUrl}?${params.toString()}` : baseUrl;
+
+  const allTabs = await chrome.tabs.query({}).catch(() => []);
+  const existing = allTabs.find((t) => t.url && t.url.startsWith(baseUrl));
+  if (existing?.id) {
+    await chrome.tabs.update(existing.id, { active: true });
+    if (typeof existing.windowId === 'number') {
+      await chrome.windows.update(existing.windowId, { focused: true }).catch(() => {});
+    }
+    broadcastEvent({
+      type: 'DEEP_DIVE_FOCUS_PARAMS',
+      episodeId: opts.episodeId,
+      seedTabId: opts.seedTabId,
+      keyword: opts.keyword,
+    });
+    return existing.id;
+  }
+
+  const created = await chrome.tabs.create({ url: fullUrl, active: true });
+  return created.id;
+}
+
+async function listReadableBrowserTabs(): Promise<ReadableTabSummary[]> {
+  const tabs = await chrome.tabs.query({ currentWindow: true }).catch(() => []);
+  const out: ReadableTabSummary[] = [];
+  for (const t of tabs) {
+    if (
+      typeof t.id === 'number' &&
+      typeof t.url === 'string' &&
+      /^https?:\/\//i.test(t.url) &&
+      !t.url.startsWith('https://gemini.google.com/') &&
+      !t.url.startsWith('https://chatgpt.com/')
+    ) {
+      out.push({
+        id: t.id,
+        title: (t.title || t.url).trim(),
+        url: t.url,
+      });
+    }
+  }
+  return out;
+}
+
+async function runDeepDiveLlmStage(
+  mode: 'markdown' | 'json',
+  prompt: string,
+  settings: ExtensionSettings,
+  sentinel?: string,
+  onProgress?: (detail: string) => void,
+  opts?: { organizeNotebook?: boolean }
+): Promise<string> {
+  await requireDataConsent();
+  if (settings.aiMode === 'gemini_api') {
+    return mode === 'markdown'
+      ? generateMarkdownWithGemini(prompt, settings, onProgress)
+      : generateTextWithGemini(prompt, settings);
+  }
+  if (settings.aiMode === 'openai_api') {
+    return mode === 'markdown'
+      ? generateMarkdownWithOpenAI(prompt, settings)
+      : generateTextWithOpenAI(prompt, settings);
+  }
+  const provider = settings.aiMode === 'web_chatgpt' ? 'chatgpt' : 'gemini';
+  return runPromptViaWebSession(provider, prompt, {
+    ...(provider === 'gemini' && opts?.organizeNotebook !== false
+      ? { notebookName: AGENTCAST_NOTEBOOK_NAME }
+      : {}),
+    requireScriptKeys: mode === 'json',
+    ...(sentinel ? { requiredSentinel: sentinel } : {}),
+    onProgress,
+  });
+}
+
+async function createDemoDeepDiveEpisode(): Promise<{ episodeId: string }> {
+  const settings = await getSettings();
+  const episodeId = `dd-demo-${Date.now()}`;
+  const rawScript = createSampleDeepDiveScript(episodeId);
+  const hydrated = hydrateSceneScriptTiming(rawScript);
+  const chapters = convertSceneScriptToPodcastChapters(hydrated.script, settings);
+  const nowIso = new Date().toISOString();
+
+  const episode: PodcastEpisode = {
+    id: episodeId,
+    episodeKind: 'deep_dive',
+    deepDiveKeyword: hydrated.script.episodeMeta.keyword,
+    deepDiveFocusAngle: hydrated.script.episodeMeta.focusAngle,
+    title: hydrated.script.episodeMeta.title,
+    subtitle: hydrated.script.episodeMeta.focusAngle,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+    status: 'ready',
+    providerLabel: 'Built-in Verified Spec Sample',
+    ttsEngineLabel: 'macOS Web Speech / Visual Frame Timer',
+    chapters,
+    totalDurationSec: hydrated.totalDurationSec,
+    sourceCount: hydrated.script.sources.length,
+  };
+
+  await db.transaction('rw', db.episodes, db.deepDiveScripts, async () => {
+    await db.episodes.put(episode);
+    await db.deepDiveScripts.put({
+      episodeId,
+      keyword: hydrated.script.episodeMeta.keyword,
+      focusAngle: hydrated.script.episodeMeta.focusAngle,
+      dossierMarkdown: SAMPLE_DEEP_DIVE_DOSSIER,
+      sceneScript: hydrated.script,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    });
+  });
+
+  broadcastEvent({ type: 'DEEP_DIVE_UPDATED', episodeId });
+  broadcastEvent({ type: 'EPISODES_UPDATED', episodeId });
+  return { episodeId };
+}
+
+async function saveEditedDeepDiveSceneScript(
+  episodeId: string,
+  rawScript: unknown
+): Promise<{ episodeId: string; totalFrames: number; totalDurationSec: number }> {
+  const validated = validateSceneScript(rawScript);
+  if (!validated.ok) {
+    throw new Error(`SceneScript 検証エラー: ${validated.issues[0]}`);
+  }
+
+  const existingEp = await db.episodes.get(episodeId);
+  const existingDd = await db.deepDiveScripts.get(episodeId);
+  if (!existingEp || !existingDd) {
+    throw new Error('対象の Deep Dive エピソードが見つかりませんでした。');
+  }
+
+  const settings = await getSettings();
+  const draftChapters = convertSceneScriptToPodcastChapters(validated.data, settings);
+  const chapterDialogueSig = (ch?: (typeof draftChapters)[number]) =>
+    !ch
+      ? ''
+      : `${ch.id}::${ch.turns.map((t) => `${t.speaker}:${t.spokenText || t.text}`).join('|')}`;
+
+  const audioRecords = await db.chapterAudio
+    .where('episodeId')
+    .equals(episodeId)
+    .sortBy('chapterIndex');
+  const staleChapterKeys: string[] = [];
+  const validAudioIndices = new Set<number>();
+  const chapterDurationsSec: Record<string, number> = {};
+
+  audioRecords.forEach((rec) => {
+    const prevCh = existingEp.chapters[rec.chapterIndex];
+    const nextCh = draftChapters[rec.chapterIndex];
+    if (
+      prevCh &&
+      nextCh &&
+      chapterDialogueSig(prevCh) === chapterDialogueSig(nextCh)
+    ) {
+      validAudioIndices.add(rec.chapterIndex);
+      if (rec.durationSec > 0) {
+        chapterDurationsSec[nextCh.id] = rec.durationSec;
+      }
+    } else {
+      staleChapterKeys.push(rec.chapterKey);
+    }
+  });
+
+  const hydrated = hydrateSceneScriptTiming(
+    validated.data,
+    Object.keys(chapterDurationsSec).length > 0 ? chapterDurationsSec : undefined
+  );
+  const chapters = convertSceneScriptToPodcastChapters(hydrated.script, settings).map((ch, idx) => {
+    const hasAudio = validAudioIndices.has(idx);
+    const measuredSec = chapterDurationsSec[ch.id];
+    return {
+      ...ch,
+      hasAudioBlob: hasAudio,
+      durationSec: hasAudio && measuredSec ? Math.round(measuredSec) : ch.durationSec,
+    };
+  });
+
+  const nowIso = new Date().toISOString();
+  await db.transaction('rw', [db.episodes, db.deepDiveScripts, db.chapterAudio], async () => {
+    if (staleChapterKeys.length > 0) {
+      await db.chapterAudio.bulkDelete(staleChapterKeys);
+    }
+    await db.deepDiveScripts.put({
+      ...existingDd,
+      keyword: hydrated.script.episodeMeta.keyword,
+      focusAngle: hydrated.script.episodeMeta.focusAngle,
+      sceneScript: hydrated.script,
+      updatedAt: nowIso,
+    });
+    await db.episodes.put({
+      ...existingEp,
+      deepDiveKeyword: hydrated.script.episodeMeta.keyword,
+      deepDiveFocusAngle: hydrated.script.episodeMeta.focusAngle,
+      title: hydrated.script.episodeMeta.title,
+      subtitle: hydrated.script.episodeMeta.focusAngle,
+      chapters,
+      totalDurationSec: hydrated.totalDurationSec,
+      sourceCount: hydrated.script.sources.length,
+      updatedAt: nowIso,
+    });
+  });
+
+  broadcastEvent({ type: 'DEEP_DIVE_UPDATED', episodeId });
+  broadcastEvent({ type: 'EPISODES_UPDATED', episodeId });
+  return {
+    episodeId,
+    totalFrames: hydrated.totalFrames,
+    totalDurationSec: hydrated.totalDurationSec,
+  };
+}
+
+async function runDeepDiveBackgroundJob(opts: {
+  keyword: string;
+  focusAngle?: string;
+  seedTabId?: number;
+}): Promise<void> {
+  if (isDeepDiveRunning) return;
+  isDeepDiveRunning = true;
+  lastDeepDiveError = '';
+  updateDeepDiveProgress(`「${opts.keyword}」の集中調査を開始しています...`, 6);
+
+  const now = Date.now();
+  const nowIso = new Date(now).toISOString();
+  const episodeId = `dd-${now}`;
+
+  try {
+    await withServiceWorkerKeepAlive(async () => {
+      await requireDataConsent();
+      const settings = await getSettings();
+      const labels = getProviderLabels(settings);
+      const focusAngle =
+        opts.focusAngle || '内部アーキテクチャ・コード実装差分・運用トレードオフの深堀り';
+
+      let effectiveTts = settings.ttsMode;
+      if (effectiveTts === 'gemini_tts' && !settings.geminiApiKey.trim()) {
+        effectiveTts = 'macos_speech';
+      } else if (effectiveTts === 'openai_tts' && !settings.openaiApiKey.trim()) {
+        effectiveTts = 'macos_speech';
+      }
+
+      const placeholder: PodcastEpisode = {
+        id: episodeId,
+        episodeKind: 'deep_dive',
+        deepDiveKeyword: opts.keyword,
+        deepDiveFocusAngle: focusAngle,
+        title: `[Deep Dive] ${opts.keyword}（調査中...）`,
+        subtitle: focusAngle,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        status: 'generating_script',
+        statusDetail: 'Stage 1/2: 一次ソース技術調査 & 5画面 SceneScript を構成中...',
+        providerLabel: labels.providerLabel,
+        ttsEngineLabel:
+          effectiveTts === 'macos_speech'
+            ? 'macOS Web Speech (ローカル日本語音声)'
+            : labels.ttsEngineLabel,
+        chapters: [],
+        totalDurationSec: 0,
+        sourceCount: 0,
+      };
+
+      await db.episodes.put(placeholder);
+      broadcastEvent({ type: 'DEEP_DIVE_UPDATED', episodeId });
+
+      // Optional Seed Tab Extraction
+      const seedItems: FeedItem[] = [];
+      if (typeof opts.seedTabId === 'number') {
+        updateDeepDiveProgress('参照シードタブから一次情報を抽出中...', 10);
+        try {
+          const extracted = await extractFromTab(opts.seedTabId, 0);
+          if (!extracted.blocked && extracted.candidates.length > 0) {
+            const ingested = await ingestCandidates(extracted.candidates.slice(0, 3));
+            seedItems.push(...ingested.items);
+          }
+        } catch (seedErr) {
+          console.warn('[agentCast Deep Dive] Seed tab extraction skipped:', seedErr);
+        }
+      }
+
+      // Stage 1/2: Unified Single-Pass Primary Research + 5-Scene SceneScript JSON Synthesis
+      // (Avoids opening 2 separate Web Gemini tabs and prevents Markdown sentinel/UI deadlocks)
+      updateDeepDiveProgress(
+        `Stage 1/2: ${labels.providerLabel} で技術調査と 5画面 SceneScript JSON を構成中...`,
+        22
+      );
+      const unifiedPrompt = buildSinglePassDeepDivePrompt({
+        keyword: opts.keyword,
+        focusAngle,
+        seedItems,
+        episodeId,
+        recordedAtIso: nowIso,
+        hostAName: settings.hostAName,
+        hostBName: settings.hostBName,
+      });
+      const unifiedRaw = await runDeepDiveLlmStage(
+        'json',
+        unifiedPrompt,
+        settings,
+        undefined,
+        (detail) => {
+          updateDeepDiveProgress(`Stage 1/2 調査・台本合成中: ${detail}`, 42);
+        },
+        { organizeNotebook: true }
+      );
+
+      const rawUrls = Array.from(
+        new Set((unifiedRaw.match(/https?:\/\/[^\s)>\]"'`\\]+/gi) || []).map((u) => u.replace(/[.,;]+$/, '')))
+      );
+      const fallbackUrls = [
+        ...seedItems.map((item) => ({ title: item.title, url: item.url })),
+        ...rawUrls.map((url) => ({ url })),
+      ];
+      const fallbackMeta = {
+        episodeId,
+        keyword: opts.keyword,
+        focusAngle,
+        recordedAt: nowIso,
+        fallbackUrls,
+      };
+
+      let validated = parseAndValidateSceneScriptResponse(unifiedRaw, { fallbackMeta });
+      if (!validated.ok) {
+        // Stage 1.5/2: 1-Shot Deterministic Validation Repair (no duplicate notebook organization, no blocking sentinel)
+        const firstPassPartial = validated.partialObj;
+        updateDeepDiveProgress(
+          `Stage 1.5/2: SceneScript スキーマ不整合 (${validated.issues.length}件) を自動修復中...`,
+          58
+        );
+        const repairPrompt = buildStage2RepairPrompt(
+          validated.rawJsonText,
+          validated.issues,
+          fallbackMeta
+        );
+        const repairedRaw = await runDeepDiveLlmStage(
+          'json',
+          repairPrompt,
+          settings,
+          undefined,
+          (detail) => {
+            updateDeepDiveProgress(`Stage 1.5/2 スキーマ修復中: ${detail}`, 64);
+          },
+          { organizeNotebook: false }
+        );
+        validated = parseAndValidateSceneScriptResponse(repairedRaw, {
+          fallbackMeta,
+          previousPartial: firstPassPartial,
+        });
+      }
+
+      if (!validated.ok) {
+        throw new Error(`SceneScript の生成・検証に失敗しました: ${validated.issues[0]}`);
+      }
+
+      const initialHydrated = hydrateSceneScriptTiming(validated.script);
+      const dossierMarkdown = buildDossierMarkdownFromScript(
+        initialHydrated.script,
+        validated.rawParsedObj
+      );
+      const chapters = convertSceneScriptToPodcastChapters(initialHydrated.script, settings);
+
+      const workingEpisode: PodcastEpisode = {
+        ...placeholder,
+        title: initialHydrated.script.episodeMeta.title,
+        subtitle: initialHydrated.script.episodeMeta.focusAngle,
+        chapters,
+        totalDurationSec: initialHydrated.totalDurationSec,
+        sourceCount: initialHydrated.script.sources.length,
+        status: effectiveTts === 'macos_speech' ? 'ready' : 'synthesizing_audio',
+        statusDetail:
+          effectiveTts === 'macos_speech'
+            ? undefined
+            : `Stage 2/2: チャプター 1/${chapters.length} の音声を合成中...`,
+        updatedAt: new Date().toISOString(),
+      };
+
+      await db.transaction('rw', db.episodes, db.deepDiveScripts, async () => {
+        await db.episodes.put(workingEpisode);
+        await db.deepDiveScripts.put({
+          episodeId,
+          keyword: initialHydrated.script.episodeMeta.keyword,
+          focusAngle: initialHydrated.script.episodeMeta.focusAngle,
+          dossierMarkdown,
+          sceneScript: initialHydrated.script,
+          createdAt: nowIso,
+          updatedAt: new Date().toISOString(),
+        });
+      });
+      broadcastEvent({ type: 'DEEP_DIVE_UPDATED', episodeId });
+
+      // Stage 3: Cloud TTS Audio Synthesis & Exact 30fps Timing Re-Hydration
+      const { measuredChapterDurations, ttsWarnings } =
+        effectiveTts !== 'macos_speech'
+          ? await synthesizeDeepDiveChaptersAudio({
+              episodeId,
+              workingEpisode,
+              effectiveTts,
+              settings,
+              progressStart: 70,
+              progressEnd: 96,
+              stagePrefix: 'Stage 2/2',
+            })
+          : { measuredChapterDurations: {} as Record<string, number>, ttsWarnings: [] as string[] };
+
+      const finalHydrated = hydrateSceneScriptTiming(
+        validated.script,
+        Object.keys(measuredChapterDurations).length > 0 ? measuredChapterDurations : undefined
+      );
+
+      workingEpisode.status = 'ready';
+      workingEpisode.statusDetail = undefined;
+      workingEpisode.totalDurationSec = finalHydrated.totalDurationSec;
+      workingEpisode.updatedAt = new Date().toISOString();
+
+      await db.transaction('rw', db.episodes, db.deepDiveScripts, async () => {
+        await db.episodes.put({ ...workingEpisode });
+        await db.deepDiveScripts.put({
+          episodeId,
+          keyword: finalHydrated.script.episodeMeta.keyword,
+          focusAngle: finalHydrated.script.episodeMeta.focusAngle,
+          dossierMarkdown,
+          sceneScript: finalHydrated.script,
+          createdAt: nowIso,
+          updatedAt: new Date().toISOString(),
+        });
+      });
+
+      updateDeepDiveProgress('Deep Dive 解説動画が完成しました！', 100);
+      broadcastEvent({
+        type: 'DEEP_DIVE_FINISHED',
+        episodeId,
+        ...(ttsWarnings.length > 0 ? { warnings: ttsWarnings } : {}),
+      });
+      broadcastEvent({ type: 'DEEP_DIVE_UPDATED', episodeId });
+      broadcastEvent({ type: 'EPISODES_UPDATED', episodeId });
+    });
+  } catch (err) {
+    lastDeepDiveError = err instanceof Error ? err.message : String(err);
+    await deleteEpisodeById(episodeId).catch(() => {});
+    broadcastEvent({ type: 'DEEP_DIVE_ERROR', message: lastDeepDiveError });
+  } finally {
+    isDeepDiveRunning = false;
+    currentDeepDiveProgress = null;
+    updateDeepDiveProgress('', null);
+  }
+}
+
+async function synthesizeDeepDiveChaptersAudio(opts: {
+  episodeId: string;
+  workingEpisode: PodcastEpisode;
+  effectiveTts: 'gemini_tts' | 'openai_tts';
+  settings: ExtensionSettings;
+  progressStart: number;
+  progressEnd: number;
+  stagePrefix: string;
+}): Promise<{
+  measuredChapterDurations: Record<string, number>;
+  synthesizedCount: number;
+  ttsWarnings: string[];
+}> {
+  const { episodeId, workingEpisode, effectiveTts, settings, progressStart, progressEnd, stagePrefix } = opts;
+  const measuredChapterDurations: Record<string, number> = {};
+  const ttsWarnings: string[] = [];
+  let synthesizedCount = 0;
+  let consecutiveTtsFailures = 0;
+
+  await withPaidApiJobBudget('deep-dive-tts', MAX_PAID_CALLS_PER_JOB, async () => {
+  for (let i = 0; i < workingEpisode.chapters.length; i++) {
+    await requireDataConsent();
+    if (i > 0) {
+      await sleep(700);
+    }
+    const ch = workingEpisode.chapters[i];
+    const ratio = i / Math.max(1, workingEpisode.chapters.length);
+    const pct = Math.round(progressStart + ratio * (progressEnd - progressStart));
+    const msg = `${stagePrefix}: チャプター ${i + 1}/${workingEpisode.chapters.length}「${ch.title.slice(0, 20)}」の音声を合成中...`;
+    updateDeepDiveProgress(msg, pct);
+    workingEpisode.statusDetail = msg;
+    workingEpisode.updatedAt = new Date().toISOString();
+    await db.episodes.put({ ...workingEpisode });
+    broadcastEvent({ type: 'DEEP_DIVE_UPDATED', episodeId });
+
+    try {
+      const audioRes =
+        effectiveTts === 'gemini_tts'
+          ? await synthesizeChapterWithGeminiTts(ch, settings, {
+              onProgress: (detail) => {
+                updateDeepDiveProgress(
+                  `${stagePrefix}: チャプター ${i + 1}/${workingEpisode.chapters.length} — ${detail}`,
+                  pct
+                );
+              },
+            })
+          : await synthesizeChapterWithOpenAITts(ch, settings);
+
+      await db.chapterAudio.put({
+        chapterKey: makeChapterKey(episodeId, i),
+        episodeId,
+        chapterIndex: i,
+        blob: audioRes.blob,
+        mimeType: audioRes.mimeType,
+        durationSec: audioRes.durationSec,
+        createdAt: new Date().toISOString(),
+      });
+
+      measuredChapterDurations[ch.id] = audioRes.durationSec;
+      workingEpisode.chapters[i] = {
+        ...ch,
+        durationSec: audioRes.durationSec,
+        hasAudioBlob: true,
+      };
+      synthesizedCount++;
+      consecutiveTtsFailures = 0;
+      workingEpisode.updatedAt = new Date().toISOString();
+      await db.episodes.put({ ...workingEpisode });
+      broadcastEvent({ type: 'DEEP_DIVE_UPDATED', episodeId });
+    } catch (ttsErr) {
+      consecutiveTtsFailures += 1;
+      const reason = ttsErr instanceof Error ? ttsErr.message : String(ttsErr);
+      console.warn(`[agentCast Deep Dive] Chapter ${i} TTS failed:`, ttsErr);
+      ttsWarnings.push(`Ch${i + 1}: ${reason}`);
+      if (isFatalPaidApiError(ttsErr) || consecutiveTtsFailures >= 2) {
+        ttsWarnings.push('課金・クォータ保護のため、残りのチャプターのAPI呼び出しを自動停止しました。');
+        break;
+      }
+    }
+  }
+  });
+
+  return { measuredChapterDurations, synthesizedCount, ttsWarnings };
+}
+
+async function runDeepDiveAudioSynthesisJob(episodeId: string): Promise<void> {
+  if (isDeepDiveRunning) return;
+  isDeepDiveRunning = true;
+  lastDeepDiveError = '';
+  updateDeepDiveProgress('Deep Dive 音声合成の準備中...', 5);
+
+  try {
+    await withServiceWorkerKeepAlive(async () => {
+      await requireDataConsent();
+      const settings = await getSettings();
+      const labels = getProviderLabels(settings);
+
+      if (settings.ttsMode === 'macos_speech') {
+        throw new Error(
+          '現在のTTS設定が「macOS Web Speech」になっています。サイドバーの「設定」タブで「Gemini Multi-Speaker TTS」または「OpenAI TTS」を選択し、APIキーを設定してください。'
+        );
+      }
+      if (settings.ttsMode === 'gemini_tts' && !settings.geminiApiKey.trim()) {
+        throw new Error(
+          'Gemini TTS 用の API キーが未設定です。サイドバーの「設定」タブで設定してください。'
+        );
+      }
+      if (settings.ttsMode === 'openai_tts' && !settings.openaiApiKey.trim()) {
+        throw new Error(
+          'OpenAI TTS 用の API キーが未設定です。サイドバーの「設定」タブで設定してください。'
+        );
+      }
+
+      const [existingEp, existingDd] = await Promise.all([
+        db.episodes.get(episodeId),
+        db.deepDiveScripts.get(episodeId),
+      ]);
+      if (!existingEp || !existingDd) {
+        throw new Error('対象の Deep Dive エピソードが見つかりませんでした。');
+      }
+
+      const hydratedBase = hydrateSceneScriptTiming(existingDd.sceneScript);
+      const chapters =
+        existingEp.chapters.length > 0
+          ? existingEp.chapters.map((ch) => ({ ...ch }))
+          : convertSceneScriptToPodcastChapters(hydratedBase.script, settings);
+
+      const workingEpisode: PodcastEpisode = {
+        ...existingEp,
+        ttsEngineLabel: labels.ttsEngineLabel,
+        chapters,
+        status: 'synthesizing_audio',
+        statusDetail: `${labels.ttsEngineLabel} で音声を合成中...`,
+        updatedAt: new Date().toISOString(),
+      };
+      await db.episodes.put({ ...workingEpisode });
+      broadcastEvent({ type: 'DEEP_DIVE_UPDATED', episodeId });
+
+      const { measuredChapterDurations, synthesizedCount, ttsWarnings } =
+        await synthesizeDeepDiveChaptersAudio({
+          episodeId,
+          workingEpisode,
+          effectiveTts: settings.ttsMode,
+          settings,
+          progressStart: 10,
+          progressEnd: 95,
+          stagePrefix: labels.ttsEngineLabel,
+        });
+
+      const finalHydrated = hydrateSceneScriptTiming(
+        hydratedBase.script,
+        Object.keys(measuredChapterDurations).length > 0 ? measuredChapterDurations : undefined
+      );
+
+      workingEpisode.status = 'ready';
+      workingEpisode.statusDetail = undefined;
+      workingEpisode.totalDurationSec = finalHydrated.totalDurationSec;
+      workingEpisode.updatedAt = new Date().toISOString();
+
+      await db.transaction('rw', db.episodes, db.deepDiveScripts, async () => {
+        await db.episodes.put({ ...workingEpisode });
+        await db.deepDiveScripts.put({
+          ...existingDd,
+          sceneScript: finalHydrated.script,
+          updatedAt: new Date().toISOString(),
+        });
+      });
+
+      if (synthesizedCount === 0 && ttsWarnings.length > 0) {
+        throw new Error(`音声合成に失敗しました: ${ttsWarnings[0]}`);
+      }
+
+      updateDeepDiveProgress('Deep Dive の音声合成が完了しました！', 100);
+      broadcastEvent({
+        type: 'DEEP_DIVE_FINISHED',
+        episodeId,
+        ...(ttsWarnings.length > 0 ? { warnings: ttsWarnings } : {}),
+      });
+      broadcastEvent({ type: 'DEEP_DIVE_UPDATED', episodeId });
+      broadcastEvent({ type: 'EPISODES_UPDATED', episodeId });
+    });
+  } catch (err) {
+    lastDeepDiveError = err instanceof Error ? err.message : String(err);
+    const ep = await db.episodes.get(episodeId).catch(() => undefined);
+    if (ep && ep.status === 'synthesizing_audio') {
+      await db.episodes.put({ ...ep, status: 'ready', statusDetail: undefined }).catch(() => {});
+    }
+    broadcastEvent({ type: 'DEEP_DIVE_ERROR', message: lastDeepDiveError });
+    broadcastEvent({ type: 'DEEP_DIVE_UPDATED', episodeId });
+  } finally {
+    isDeepDiveRunning = false;
+    currentDeepDiveProgress = null;
+    updateDeepDiveProgress('', null);
+  }
 }

@@ -1,10 +1,17 @@
+import {
+  acquirePaidApiSlot,
+  isFatalPaidApiError,
+  isHardQuotaOrBilling429,
+  PaidApiBudgetError,
+  recordPaidApi429,
+} from '../shared/api-budget-guard';
 import { requireDataConsent } from '../shared/data-consent';
 import type {
   EpisodeChapter,
   ExtensionSettings,
   FeedItem,
 } from '../shared/types';
-import { base64ToUint8Array, ensurePlayableAudioBlob } from '../shared/wav-utils';
+import { base64ToUint8Array, ensurePlayableAudioBlob, mergeAudioBlobs } from '../shared/wav-utils';
 import {
   buildPodcastScriptPrompt,
   parseGeneratedScriptJson,
@@ -12,10 +19,10 @@ import {
 } from './prompt-builder';
 
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
-const RETRYABLE_HTTP_STATUSES = new Set([429, 500, 502, 503, 504]);
+const RETRYABLE_HTTP_STATUSES = new Set([500, 502, 503, 504]);
 const SCRIPT_TIMEOUT_MS = 90_000;
 const TEXT_TIMEOUT_MS = 60_000;
-const TTS_TIMEOUT_MS = 60_000;
+const TTS_TIMEOUT_MS = 90_000;
 const SCRIPT_FALLBACK_MODEL = 'gemini-2.5-flash';
 
 export interface GeminiRetryOptions {
@@ -45,7 +52,10 @@ export function formatFriendlyGeminiError(status: number, rawBody: string, conte
     return `${context}エラー (503): Geminiサーバーが混雑しています。しばらく待ってから再試行するか、「設定」タブで別のモデル（例: gemini-2.5-flash）に変更してお試しください。`;
   }
   if (status === 429) {
-    return `${context}エラー (429): Gemini API の利用上限（レート制限）に達しました。少し時間をおいてから再試行してください。`;
+    if (isHardQuotaOrBilling429(rawBody)) {
+      return `${context}エラー (429): Gemini API の日次利用枠（RPD）または課金クォータ上限に達しました。課金保護のため後続のリクエストを自動停止しました。`;
+    }
+    return `${context}エラー (429): Gemini API の利用上限（レート制限）に達しました。連打・課金保護のため自動停止しました（1分ほどおいて再試行してください）。`;
   }
   if (status === 401 || status === 403) {
     return `${context}エラー (${status}): Gemini APIキーが無効か権限がありません。「設定」タブでAPIキーをご確認ください。`;
@@ -79,6 +89,7 @@ export async function fetchGeminiWithRetry(
     const timer = setTimeout(() => controller.abort(), timeoutMs);
 
     try {
+      await acquirePaidApiSlot('gemini', context);
       const response = await fetch(url, {
         ...init,
         signal: controller.signal,
@@ -89,6 +100,9 @@ export async function fetchGeminiWithRetry(
       }
 
       const errBody = await response.text().catch(() => '');
+      if (response.status === 429) {
+        await recordPaidApi429('gemini', errBody);
+      }
       const httpErr = new GeminiHttpError(response.status, errBody, context);
       lastError = httpErr;
 
@@ -104,6 +118,9 @@ export async function fetchGeminiWithRetry(
       );
       await new Promise((r) => setTimeout(r, delayMs));
     } catch (err) {
+      if (err instanceof PaidApiBudgetError) {
+        throw err;
+      }
       if (err instanceof GeminiHttpError) {
         if (!err.retryable || attempt >= maxRetries) throw err;
         lastError = err;
@@ -234,6 +251,39 @@ export async function generateScriptWithGemini(
  * Generic JSON-mode request. `extraParts` lets callers attach e.g.
  * `{ fileData: { fileUri: 'https://www.youtube.com/watch?v=…' } }` for native video understanding.
  */
+export async function generateMarkdownWithGemini(
+  prompt: string,
+  settings: ExtensionSettings,
+  onProgress?: (detail: string) => void
+): Promise<string> {
+  const apiKey = settings.geminiApiKey.trim();
+  if (!apiKey) throw new Error('Gemini APIキーが未設定です。');
+  const model = settings.geminiModel.trim() || 'gemini-flash-latest';
+  await requireDataConsent();
+  const response = await fetchGeminiWithRetry(
+    `${GEMINI_API_BASE}/${encodeURIComponent(model)}:generateContent`,
+    {
+      method: 'POST',
+      redirect: 'error',
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+      body: JSON.stringify({
+        contents: [{ role: 'user', parts: [{ text: prompt }] }],
+        generationConfig: { temperature: 0.35 },
+      }),
+    },
+    {
+      timeoutMs: SCRIPT_TIMEOUT_MS,
+      maxRetries: 2,
+      onProgress,
+      context: 'Gemini 技術調査 (Stage 1)',
+    }
+  );
+  const data = await response.json();
+  const textOut = extractGeminiResponseText(data);
+  if (!textOut) throw new Error('Gemini APIから空の調査レスポンスが返されました。');
+  return textOut;
+}
+
 export async function generateTextWithGemini(
   prompt: string,
   settings: ExtensionSettings,
@@ -303,11 +353,14 @@ async function requestGeminiTtsModel(
         },
       ];
 
-  const payload = {
-    contents,
-    generationConfig: {
-      responseModalities: ['AUDIO'],
-      speechConfig: {
+  const uniqueSpeakers = new Set(chapter.turns.map((t) => t.speaker));
+  const useMultiSpeaker = uniqueSpeakers.size >= 2;
+  const singleSpeakerVoice = uniqueSpeakers.has('HostB') && !uniqueSpeakers.has('HostA')
+    ? settings.hostBVoice || 'Aoede'
+    : settings.hostAVoice || 'Puck';
+
+  const speechConfig = useMultiSpeaker
+    ? {
         multiSpeakerVoiceConfig: {
           speakerVoiceConfigs: [
             {
@@ -328,7 +381,20 @@ async function requestGeminiTtsModel(
             },
           ],
         },
-      },
+      }
+    : {
+        voiceConfig: {
+          prebuiltVoiceConfig: {
+            voiceName: singleSpeakerVoice,
+          },
+        },
+      };
+
+  const payload = {
+    contents,
+    generationConfig: {
+      responseModalities: ['AUDIO'],
+      speechConfig,
     },
   };
 
@@ -367,6 +433,87 @@ async function requestGeminiTtsModel(
   return ensurePlayableAudioBlob(rawBytes, mimeType);
 }
 
+export const MAX_GEMINI_TTS_TURNS_PER_CHUNK = 16;
+export const MAX_GEMINI_TTS_CHARS_PER_CHUNK = 2200;
+export const MAX_GEMINI_TTS_CHUNKS_PER_CHAPTER = 3;
+
+export function splitChapterTurnsForGeminiTts(chapter: EpisodeChapter): EpisodeChapter[] {
+  const turns = chapter.turns.filter((t) => (t.spokenText || t.text || '').trim().length > 0);
+  if (turns.length === 0) return [];
+  const totalChars = turns.reduce((s, t) => s + (t.spokenText || t.text || '').length, 0);
+  if (turns.length <= MAX_GEMINI_TTS_TURNS_PER_CHUNK && totalChars <= MAX_GEMINI_TTS_CHARS_PER_CHUNK) {
+    return [{ ...chapter, turns }];
+  }
+
+  const chunks: EpisodeChapter[] = [];
+  let current: EpisodeChapter['turns'] = [];
+  let currentChars = 0;
+
+  for (const turn of turns) {
+    const turnLen = (turn.spokenText || turn.text || '').length;
+    const canStartNewChunk = chunks.length + 1 < MAX_GEMINI_TTS_CHUNKS_PER_CHAPTER;
+    if (
+      canStartNewChunk &&
+      current.length > 0 &&
+      (current.length >= MAX_GEMINI_TTS_TURNS_PER_CHUNK ||
+        currentChars + turnLen > MAX_GEMINI_TTS_CHARS_PER_CHUNK)
+    ) {
+      chunks.push({ ...chapter, turns: current });
+      current = [];
+      currentChars = 0;
+    }
+    current.push(turn);
+    currentChars += turnLen;
+  }
+  if (current.length > 0) {
+    chunks.push({ ...chapter, turns: current });
+  }
+  return chunks;
+}
+
+function canFallbackGeminiTtsModel(err: unknown): boolean {
+  if (isFatalPaidApiError(err)) return false;
+  if (err instanceof GeminiHttpError) {
+    // Only fall back to alternate TTS model if model ID is unavailable (404) or overloaded (5xx)
+    return err.status === 404 || err.status >= 500;
+  }
+  return isRetryableNetworkOrTimeoutError(err);
+}
+
+async function synthesizeSingleGeminiTtsChunk(
+  apiKey: string,
+  chapterChunk: EpisodeChapter,
+  settings: ExtensionSettings,
+  retryOpts?: Pick<GeminiRetryOptions, 'timeoutMs' | 'maxRetries' | 'baseDelayMs' | 'onProgress'>
+): Promise<{ blob: Blob; durationSec: number; mimeType: string }> {
+  const primaryModel = settings.geminiTtsModel.trim() || 'gemini-3.8-flash-tts';
+  const fallbackModels = ['gemini-3.8-flash-tts', 'gemini-2.5-flash-preview-tts'].filter(
+    (m) => m !== primaryModel
+  );
+  const candidateModels = [primaryModel, ...fallbackModels];
+
+  let lastError: unknown;
+  for (let idx = 0; idx < candidateModels.length; idx++) {
+    const candidateModel = candidateModels[idx];
+    try {
+      return await requestGeminiTtsModel(apiKey, candidateModel, chapterChunk, settings, {
+        ...retryOpts,
+        // Cap TTS retries to 1 (for 503 only) to prevent request multiplication
+        maxRetries: retryOpts?.maxRetries ?? 1,
+      });
+    } catch (err) {
+      lastError = err;
+      if (idx + 1 >= candidateModels.length || !canFallbackGeminiTtsModel(err)) {
+        throw err;
+      }
+    }
+  }
+
+  throw lastError instanceof Error
+    ? lastError
+    : new Error('Gemini Multi-Speaker TTSの音声合成に失敗しました。');
+}
+
 export async function synthesizeChapterWithGeminiTts(
   chapter: EpisodeChapter,
   settings: ExtensionSettings,
@@ -377,21 +524,37 @@ export async function synthesizeChapterWithGeminiTts(
     throw new Error('Gemini TTS用のAPIキーが設定されていません。');
   }
 
-  const primaryModel = settings.geminiTtsModel.trim() || 'gemini-3.8-flash-tts';
-  const fallbackModels = ['gemini-3.8-flash-tts', 'gemini-2.5-flash-preview-tts'].filter(
-    (m) => m !== primaryModel
-  );
-
-  let lastError: unknown;
-  for (const candidateModel of [primaryModel, ...fallbackModels]) {
-    try {
-      return await requestGeminiTtsModel(apiKey, candidateModel, chapter, settings, retryOpts);
-    } catch (err) {
-      lastError = err;
-    }
+  const chunks = splitChapterTurnsForGeminiTts(chapter);
+  if (chunks.length === 0) {
+    throw new Error('音声合成対象のセリフが空です。');
+  }
+  if (chunks.length === 1) {
+    return synthesizeSingleGeminiTtsChunk(apiKey, chunks[0], settings, retryOpts);
   }
 
-  throw lastError instanceof Error
-    ? lastError
-    : new Error('Gemini Multi-Speaker TTSの音声合成に失敗しました。');
+  const chunkResults: Array<{ blob: Blob; durationSec: number; mimeType: string }> = [];
+  for (let i = 0; i < chunks.length; i++) {
+    if (i > 0) {
+      await new Promise((r) => setTimeout(r, 450));
+    }
+    retryOpts?.onProgress?.(`パート ${i + 1}/${chunks.length} を音声合成中...`);
+    const res = await synthesizeSingleGeminiTtsChunk(apiKey, chunks[i], settings, retryOpts);
+    chunkResults.push(res);
+  }
+
+  const merged = await mergeAudioBlobs(
+    chunkResults.map((r) => ({ blob: r.blob, mimeType: r.mimeType }))
+  );
+  const totalDurationSec =
+    Math.round(
+      (chunkResults.reduce((s, r) => s + r.durationSec, 0) +
+        Math.max(0, chunkResults.length - 1) * 0.6) *
+        10
+    ) / 10;
+
+  return {
+    blob: merged.blob,
+    durationSec: Math.max(1, totalDurationSec),
+    mimeType: merged.mimeType,
+  };
 }

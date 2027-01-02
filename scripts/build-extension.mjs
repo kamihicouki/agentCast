@@ -225,7 +225,7 @@ function generateManifest() {
 
 function writeBuildMeta(buildId) {
   const hash = crypto.createHash('sha1');
-  for (const file of ['manifest.json', 'background.js', 'content.js', 'sidepanel.html', 'offscreen.html', 'help.html']) {
+  for (const file of ['manifest.json', 'background.js', 'content.js', 'sidepanel.html', 'deepdive.html', 'offscreen.html', 'help.html']) {
     const p = path.join(outDir, file);
     if (fs.existsSync(p)) {
       hash.update(fs.readFileSync(p));
@@ -287,6 +287,7 @@ async function buildOnce() {
       rollupOptions: {
         input: {
           sidepanel: path.resolve(rootDir, 'sidepanel.html'),
+          deepdive: path.resolve(rootDir, 'deepdive.html'),
           offscreen: path.resolve(rootDir, 'offscreen.html'),
           help: path.resolve(rootDir, 'help.html'),
         },
@@ -299,7 +300,7 @@ async function buildOnce() {
     },
   });
 
-  // 2. Background Service Worker (single self-contained ES module file)
+  // 2. Background Service Worker (minified ES module + vendor chunk for fast MV3 module loading)
   await build({
     root: rootDir,
     configFile: false,
@@ -309,15 +310,25 @@ async function buildOnce() {
       outDir,
       emptyOutDir: false,
       sourcemap: false,
+      minify: 'esbuild',
       target: 'es2022',
-      lib: {
-        entry: path.resolve(rootDir, 'src/entrypoints/background/index.ts'),
-        formats: ['es'],
-        fileName: () => 'background.js',
-      },
       rollupOptions: {
+        input: {
+          background: path.resolve(rootDir, 'src/entrypoints/background/index.ts'),
+        },
         output: {
-          inlineDynamicImports: true,
+          format: 'es',
+          entryFileNames: 'background.js',
+          chunkFileNames: 'assets/[name].js',
+          manualChunks(id) {
+            if (id.includes('node_modules')) {
+              return 'bg-vendor';
+            }
+            if (id.includes('web-llm-bridge') || id.includes('auto-publish') || id.includes('deep-dive')) {
+              return 'bg-bridge';
+            }
+            return undefined;
+          },
         },
       },
     },
@@ -351,8 +362,13 @@ async function buildOnce() {
   writeIcons();
   generateManifest();
   const meta = writeBuildMeta(buildId);
+  if (buildTarget === 'main') {
+    const distMainDir = path.resolve(rootDir, 'dist/main');
+    fs.rmSync(distMainDir, { recursive: true, force: true });
+    fs.cpSync(outDir, distMainDir, { recursive: true });
+  }
   console.log(
-    `[agentCast] Built (${buildTarget}) -> dist/chrome-mv3 in ${Date.now() - t0}ms [buildId=${meta.buildId}]`
+    `[agentCast] Built (${buildTarget}) -> dist/chrome-mv3${buildTarget === 'main' ? ' & dist/main' : ''} in ${Date.now() - t0}ms [buildId=${meta.buildId}]`
   );
 }
 
@@ -384,7 +400,7 @@ if (isWatch) {
     }
   };
 
-  for (const watchTarget of ['src', 'sidepanel.html', 'offscreen.html', 'help.html']) {
+  for (const watchTarget of ['src', 'sidepanel.html', 'deepdive.html', 'offscreen.html', 'help.html']) {
     const absTarget = path.join(rootDir, watchTarget);
     if (!fs.existsSync(absTarget)) continue;
     fs.watch(absTarget, { recursive: fs.statSync(absTarget).isDirectory() }, (_event, filename) => {

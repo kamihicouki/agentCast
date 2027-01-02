@@ -10,6 +10,7 @@ import {
   type WatchTarget,
 } from '../shared/types';
 import { canonicalizeUrl, computeItemId, makeExcerpt } from '../shared/url-utils';
+import type { SceneScript } from '../deep-dive/scene-script';
 import { DATA_CONSENT_REQUIRED, SETTINGS_STORAGE_KEY } from '../shared/data-consent';
 
 export interface ChapterAudioRecord {
@@ -31,6 +32,16 @@ export interface PublishMediaRecord {
   createdAt: number;
 }
 
+export interface DeepDiveScriptRecord {
+  episodeId: string;
+  keyword: string;
+  focusAngle: string;
+  dossierMarkdown: string;
+  sceneScript: SceneScript;
+  createdAt: string;
+  updatedAt: string;
+}
+
 class AgentCastDatabase extends Dexie {
   feedItems!: Table<FeedItem, string>;
   episodes!: Table<PodcastEpisode, string>;
@@ -39,6 +50,7 @@ class AgentCastDatabase extends Dexie {
   videoDigests!: Table<VideoDigest, string>;
   credentialKeys!: Table<{ id: string; key: CryptoKey }, string>;
   publishMedia!: Table<PublishMediaRecord, string>;
+  deepDiveScripts!: Table<DeepDiveScriptRecord, string>;
 
   constructor() {
     super('agentCastDB');
@@ -57,6 +69,10 @@ class AgentCastDatabase extends Dexie {
     });
     this.version(3).stores({ credentialKeys: 'id' });
     this.version(4).stores({ publishMedia: 'jobId, createdAt' });
+    // v0.11.0: Deep Dive 2-stage Dossier + SceneScript video episodes
+    this.version(5).stores({
+      deepDiveScripts: 'episodeId, keyword, createdAt',
+    });
   }
 }
 

@@ -688,6 +688,22 @@ export function SettingsPanel({
             </p>
           </div>
           <div className="field-row">
+            <label className="field-label">Deep Dive 解説動画用の再生リスト（任意）</label>
+            <input
+              className="field-input"
+              placeholder="未入力時は上のポッドキャスト / 再生リストを使用"
+              value={settings.publish.youtubeDeepDivePlaylistName || ''}
+              onChange={(e) =>
+                void onPatchSettings({
+                  publish: {
+                    ...settings.publish,
+                    youtubeDeepDivePlaylistName: e.target.value,
+                  },
+                })
+              }
+            />
+          </div>
+          <div className="field-row">
             <label className="field-label">デフォルト公開範囲</label>
             <select
               className="field-select"

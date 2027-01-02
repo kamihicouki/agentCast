@@ -1,3 +1,4 @@
+import { isFatalPaidApiError } from '../shared/api-budget-guard';
 import type { DigestVerdict, ExtensionSettings, VideoDigest } from '../shared/types';
 import { parseJsonObjectWithRepair } from './json-repair';
 import {
@@ -213,7 +214,7 @@ export async function summarizeYouTubeVideo(
   const canonicalUrl = `https://www.youtube.com/watch?v=${material.info.videoId}`;
   const attempts: Exclude<VideoDigest['method'], 'heuristic'>[] = [];
   if (material.transcript.length > 200) attempts.push('transcript');
-  if (settings.geminiApiKey.trim() && settings.aiMode !== 'openai_api') attempts.push('gemini_video');
+  if (settings.aiMode === 'gemini_api' && settings.geminiApiKey.trim()) attempts.push('gemini_video');
   attempts.push('description');
 
   let lastErr: unknown;
@@ -234,6 +235,9 @@ export async function summarizeYouTubeVideo(
       return parseVideoDigestJson(out, material, method);
     } catch (err) {
       lastErr = err;
+      if (isFatalPaidApiError(err)) {
+        break;
+      }
     }
   }
   console.warn('[agentCast] video digest LLM failed, using heuristic:', lastErr);

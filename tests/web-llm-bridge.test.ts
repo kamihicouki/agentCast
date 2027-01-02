@@ -419,4 +419,349 @@ describe('Web session DOM submit & state reader (Gemini / ChatGPT)', () => {
     expect(realScript.shouldAccept).toBe(true);
     expect(realScript.effectiveText).toBe(SAMPLE_SCRIPT_JSON);
   });
+
+  it('ignores idle .stop-icon children inside Gemini Send/Mic buttons and Neon overlays (regression for false verified=true, gen=true, think=true)', async () => {
+    let micClicked = false;
+    let sendClicked = false;
+    document.body.innerHTML = `
+      <main>
+        <input-area-v2>
+          <rich-textarea>
+            <div class="ql-editor ql-blank" contenteditable="true" role="textbox"></div>
+          </rich-textarea>
+          <button class="send-button" aria-label="音声入力">
+            <mat-icon fonticon="mic">mic</mat-icon>
+            <span class="stop-icon"></span>
+          </button>
+        </input-area-v2>
+      </main>
+      <div class="cdk-overlay-container">
+        <div role="alert" data-test-id="background-task-toast">
+          <button aria-label="停止"><span class="stop-icon"></span></button>
+        </div>
+      </div>
+    `;
+
+    // 1. State reader on idle /app MUST NOT report gen=true or think=true from idle .stop-icon or Neon toast
+    const idleState = runDomReadWebSessionState('gemini', 0, '');
+    expect(idleState.ok).toBe(true);
+    expect(idleState.isGenerating).toBe(false);
+    expect(idleState.isThinking).toBe(false);
+    expect(idleState.debugInfo).toContain('gen=false');
+    expect(idleState.debugInfo).toContain('think=false');
+
+    // 2. Submit must wait for Mic -> Send flip on input event, never click while in Mic state, and verify honest dispatch
+    const editor = document.querySelector<HTMLElement>('.ql-editor')!;
+    const btn = document.querySelector<HTMLButtonElement>('button.send-button')!;
+    editor.addEventListener('input', () => {
+      setTimeout(() => {
+        btn.setAttribute('aria-label', 'プロンプトを送信');
+        const icon = btn.querySelector('mat-icon')!;
+        icon.setAttribute('fonticon', 'send');
+        icon.textContent = 'send';
+      }, 20);
+    });
+    btn.addEventListener('click', () => {
+      if (btn.getAttribute('aria-label') === '音声入力') {
+        micClicked = true;
+      } else {
+        sendClicked = true;
+        editor.textContent = '';
+      }
+    });
+
+    const submitRes = await runDomSubmitPromptInWebSession('gemini', 'qwen4, gemma4, local llm');
+    expect(submitRes.ok).toBe(true);
+    expect(micClicked).toBe(false);
+    expect(sendClicked).toBe(true);
+    expect(editor.classList.contains('ql-blank')).toBe(false);
+    expect(submitRes.submitMethod).toBe('button');
+    expect(submitRes.submitVerified).toBe(true);
+  });
+
+  it('does not falsely report submitVerified=true from .stop-icon inside an idle Send button and escalates to Enter key', async () => {
+    let enterKeyDispatched = false;
+    document.body.innerHTML = `
+      <main>
+        <input-area-v2>
+          <rich-textarea>
+            <div class="ql-editor ql-blank" contenteditable="true" role="textbox"></div>
+          </rich-textarea>
+          <button class="send-button" aria-label="プロンプトを送信">
+            <mat-icon fonticon="send">send</mat-icon>
+            <span class="stop-icon"></span>
+          </button>
+        </input-area-v2>
+      </main>
+    `;
+
+    const editor = document.querySelector<HTMLElement>('.ql-editor')!;
+    editor.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') {
+        enterKeyDispatched = true;
+        editor.textContent = '';
+      }
+    });
+
+    const res = await runDomSubmitPromptInWebSession('gemini', 'Enterフォールバック検証プロンプト');
+    expect(res.ok).toBe(true);
+    expect(enterKeyDispatched).toBe(true);
+    expect(res.submitVerified).toBe(true);
+  });
+
+  it('prioritizes full Markdown dossier containing requiredSentinel over embedded JSON code blocks', () => {
+    document.body.innerHTML = `
+      <main>
+        <model-response>
+          <message-content class="model-response-text">
+            <div class="markdown">
+              <h1>Technical Dossier: Local LLM</h1>
+              <pre><code>{"quantization": "Q4_K_M", "vramGb": 16}</code></pre>
+              <p>結論: KVキャッシュ量子化との併用を推奨。</p>
+              <p>&lt;&lt;&lt;END_TECHNICAL_DOSSIER&gt;&gt;&gt;</p>
+            </div>
+          </message-content>
+        </model-response>
+      </main>
+    `;
+
+    const state = runDomReadWebSessionState('gemini', 0, '', '<<<END_TECHNICAL_DOSSIER>>>');
+    expect(state.ok).toBe(true);
+    expect(state.responseText).toContain('Technical Dossier: Local LLM');
+    expect(state.responseText).toContain('<<<END_TECHNICAL_DOSSIER>>>');
+  });
+
+  it('prefers pure <pre><code> SceneScript JSON over prose-wrapped model-response when SCENESCRIPT_SENTINEL sits outside <pre>', () => {
+    const cleanScriptJson = JSON.stringify({
+      schemaVersion: '1.0',
+      scenes: [{ sceneId: 'sc-1', type: 'arch_flow' }],
+      beats: [{ beatId: 'b-1', chapterId: 'ch-1' }],
+    });
+    document.body.innerHTML = `
+      <main>
+        <model-response>
+          <message-content class="model-response-text">
+            <div class="markdown">
+              <p>以下がリクエストされた {"format":"v1"} の SceneScript JSON です：</p>
+              <code-block>
+                <div class="code-block-header">JSON</div>
+                <pre><code>${cleanScriptJson}</code></pre>
+              </code-block>
+              <p>&lt;&lt;&lt;END_SCENESCRIPT_JSON&gt;&gt;&gt;</p>
+            </div>
+          </message-content>
+        </model-response>
+      </main>
+    `;
+
+    const state = runDomReadWebSessionState('gemini', 0, '', '<<<END_SCENESCRIPT_JSON>>>');
+    expect(state.ok).toBe(true);
+    expect(state.hasCompleteJson).toBe(true);
+    expect(state.hasScriptKeys).toBe(true);
+    expect(state.responseText.startsWith('{')).toBe(true);
+    expect(state.responseText).not.toContain('以下がリクエストされた');
+    expect(state.responseText).toContain('<<<END_SCENESCRIPT_JSON>>>');
+  });
+
+  it('detects hasCompletionUi=true even when Gemini Neon message-actions has hover-only opacity:0 in background tabs', () => {
+    document.body.innerHTML = `
+      <main>
+        <model-response>
+          <message-content class="model-response-text">${SAMPLE_SCRIPT_JSON}</message-content>
+          <message-actions style="opacity: 0">
+            <button aria-label="コピー" style="opacity: 0">content_copy</button>
+          </message-actions>
+        </model-response>
+      </main>
+    `;
+
+    const state = runDomReadWebSessionState('gemini', 0, '');
+    expect(state.ok).toBe(true);
+    expect(state.hasCompletionUi).toBe(true);
+    expect(state.responseText.startsWith('{')).toBe(true);
+  });
+
+  it('prefers pure <pre><code> JSON over prose-wrapped model-response even without requiredSentinel', () => {
+    document.body.innerHTML = `
+      <main>
+        <model-response>
+          <message-content class="model-response-text">
+            <div class="markdown">
+              <p>リクエストされた台本JSONを作成しました：</p>
+              <pre><code>${SAMPLE_SCRIPT_JSON}</code></pre>
+            </div>
+          </message-content>
+        </model-response>
+      </main>
+    `;
+
+    const state = runDomReadWebSessionState('gemini', 0, '');
+    expect(state.ok).toBe(true);
+    expect(state.hasCompleteJson).toBe(true);
+    expect(state.hasScriptKeys).toBe(true);
+    expect(state.responseText.startsWith('{')).toBe(true);
+    expect(state.responseText).not.toContain('リクエストされた台本JSON');
+  });
+
+  it('never deadlocks on Markdown responses without {} braces when sentinel is omitted and hasCompletionUi is false (pstack skill regression)', () => {
+    const markdownNoBraces =
+      '# Technical Dossier: pstack skill\n\n## 1. 解決する本質的課題\n- eu-stack -p 12345 でSIGSTOP時間を最小化する設計思想と使い方。';
+
+    const accepted = evaluateWebSessionPollDecision({
+      provider: 'gemini',
+      initialCount: 0,
+      requireScriptKeys: false,
+      requiredSentinel: '<<<END_TECHNICAL_DOSSIER>>>',
+      stablePolls: 7,
+      elapsedMs: 28_000,
+      pollState: {
+        ok: true,
+        responseText: markdownNoBraces,
+        hasCompleteJson: false,
+        hasScriptKeys: false,
+        isGenerating: false,
+        hasCompletionUi: false,
+        responseCount: 1,
+        hasModelResponse: true,
+        hasChatPath: true,
+      },
+    });
+    expect(accepted.shouldAccept).toBe(true);
+    expect(accepted.effectiveText).toBe(markdownNoBraces);
+
+    // Also escapes stuck false-positive isGenerating=true and unmatched single '{'
+    const unmatchedBraceStuckGen = evaluateWebSessionPollDecision({
+      provider: 'gemini',
+      initialCount: 0,
+      requireScriptKeys: false,
+      stablePolls: 14,
+      elapsedMs: 36_000,
+      pollState: {
+        ok: true,
+        responseText: `${markdownNoBraces}\n実行例: pstack \${TARGET_PID:-1} で全スレッドのバックトレースを安全に採取します。`.repeat(2),
+        hasCompleteJson: false,
+        hasScriptKeys: false,
+        isGenerating: true,
+        hasCompletionUi: false,
+        responseCount: 1,
+        hasModelResponse: true,
+        hasChatPath: true,
+      },
+    });
+    expect(unmatchedBraceStuckGen.shouldAccept).toBe(true);
+  });
+
+  it('fast-completes valid SceneScript JSON even when optional trailing sentinel was omitted and isGenerating is stuck true', () => {
+    const decision = evaluateWebSessionPollDecision({
+      provider: 'gemini',
+      initialCount: 0,
+      requireScriptKeys: true,
+      requiredSentinel: '<<<END_SCENESCRIPT_JSON>>>',
+      stablePolls: 5,
+      elapsedMs: 40_000,
+      pollState: {
+        ok: true,
+        responseText: SAMPLE_SCRIPT_JSON,
+        hasCompleteJson: true,
+        hasScriptKeys: true,
+        isGenerating: true,
+        hasCompletionUi: false,
+        responseCount: 1,
+        hasModelResponse: true,
+        hasChatPath: true,
+      },
+    });
+    expect(decision.shouldAccept).toBe(true);
+  });
+
+  it('detects active Thinking even when Gemini collapses .thought-content inside <model-thoughts>', () => {
+    document.body.innerHTML = `
+      <main>
+        <user-query>pstack skill の設計思想と使い方</user-query>
+        <model-response>
+          <model-thoughts>
+            <div class="thought-content" style="display: none">Google 検索で一次情報を調査中...</div>
+          </model-thoughts>
+        </model-response>
+      </main>
+    `;
+
+    const state = runDomReadWebSessionState('gemini', 0, '');
+    expect(state.ok).toBe(true);
+    expect(state.responseText).toBe('');
+    expect(state.isThinking).toBe(true);
+    expect(state.isGenerating).toBe(true);
+  });
+
+  it('waits for Quill MutationObserver microtask before firing input event and wakes up gemini-permissions page-bridge without doubling draft (draft=8213 regression)', async () => {
+    document.documentElement.setAttribute('data-gg-core-bridge', '3');
+    document.documentElement.setAttribute('data-gemini-gravity-active', 'false');
+    let wakeupCount = 0;
+    const onWakeup = () => {
+      wakeupCount += 1;
+    };
+    window.addEventListener('gemini-gravity:wakeup', onWakeup);
+
+    document.body.innerHTML = `
+      <main>
+        <input-area-v2>
+          <rich-textarea>
+            <div class="ql-container">
+              <div class="ql-editor ql-blank" contenteditable="true" role="textbox"></div>
+            </div>
+          </rich-textarea>
+          <div class="send-button-container disabled">
+            <button class="send-button" aria-label="プロンプトを送信">Send</button>
+          </div>
+        </input-area-v2>
+      </main>
+    `;
+
+    const editor = document.querySelector<HTMLElement>('.ql-editor')!;
+    const sendWrap = document.querySelector<HTMLElement>('.send-button-container')!;
+    const sendBtn = document.querySelector<HTMLButtonElement>('button.send-button')!;
+
+    // Simulate real Quill: internal quillModel only updates asynchronously in MutationObserver microtask!
+    let quillInternalModel = '';
+    let angularBoundValue = '';
+    let sentPayload = '';
+
+    const observer = new MutationObserver(() => {
+      quillInternalModel = (editor.textContent || '').trim();
+    });
+    observer.observe(editor, { childList: true, subtree: true, characterData: true });
+
+    // Simulate real Angular rich-textarea: reads quillInternalModel AT THE MOMENT 'input' fires!
+    editor.addEventListener('input', (ev) => {
+      const ie = ev as InputEvent;
+      expect(ie.inputType).toBe('insertFromPaste');
+      angularBoundValue = quillInternalModel;
+      if (angularBoundValue.length > 0) {
+        sendWrap.classList.remove('disabled');
+      }
+    });
+
+    sendBtn.addEventListener('click', () => {
+      if (sendWrap.classList.contains('disabled') || !angularBoundValue) {
+        return; // Ignored when Angular model is empty or wrapper is disabled!
+      }
+      sentPayload = angularBoundValue;
+      editor.replaceChildren();
+    });
+
+    const longPrompt = 'あ'.repeat(4106) + '\n' + 'い'.repeat(4106);
+    const res = await runDomSubmitPromptInWebSession('gemini', longPrompt);
+
+    observer.disconnect();
+    window.removeEventListener('gemini-gravity:wakeup', onWakeup);
+    document.documentElement.removeAttribute('data-gg-core-bridge');
+    document.documentElement.removeAttribute('data-gemini-gravity-active');
+    document.documentElement.removeAttribute('data-gemini-permissions-active');
+
+    expect(res.ok).toBe(true);
+    expect(res.submitMethod).toBe('button');
+    expect(res.submitVerified).toBe(true);
+    expect(wakeupCount).toBeGreaterThan(0);
+    expect(sentPayload.length).toBe(8212);
+  });
 });
