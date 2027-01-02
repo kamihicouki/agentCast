@@ -692,4 +692,76 @@ describe('Web session DOM submit & state reader (Gemini / ChatGPT)', () => {
     expect(state.isThinking).toBe(true);
     expect(state.isGenerating).toBe(true);
   });
+
+  it('waits for Quill MutationObserver microtask before firing input event and wakes up gemini-permissions page-bridge without doubling draft (draft=8213 regression)', async () => {
+    document.documentElement.setAttribute('data-gg-core-bridge', '3');
+    document.documentElement.setAttribute('data-gemini-gravity-active', 'false');
+    let wakeupCount = 0;
+    const onWakeup = () => {
+      wakeupCount += 1;
+    };
+    window.addEventListener('gemini-gravity:wakeup', onWakeup);
+
+    document.body.innerHTML = `
+      <main>
+        <input-area-v2>
+          <rich-textarea>
+            <div class="ql-container">
+              <div class="ql-editor ql-blank" contenteditable="true" role="textbox"></div>
+            </div>
+          </rich-textarea>
+          <div class="send-button-container disabled">
+            <button class="send-button" aria-label="プロンプトを送信">Send</button>
+          </div>
+        </input-area-v2>
+      </main>
+    `;
+
+    const editor = document.querySelector<HTMLElement>('.ql-editor')!;
+    const sendWrap = document.querySelector<HTMLElement>('.send-button-container')!;
+    const sendBtn = document.querySelector<HTMLButtonElement>('button.send-button')!;
+
+    // Simulate real Quill: internal quillModel only updates asynchronously in MutationObserver microtask!
+    let quillInternalModel = '';
+    let angularBoundValue = '';
+    let sentPayload = '';
+
+    const observer = new MutationObserver(() => {
+      quillInternalModel = (editor.textContent || '').trim();
+    });
+    observer.observe(editor, { childList: true, subtree: true, characterData: true });
+
+    // Simulate real Angular rich-textarea: reads quillInternalModel AT THE MOMENT 'input' fires!
+    editor.addEventListener('input', (ev) => {
+      const ie = ev as InputEvent;
+      expect(ie.inputType).toBe('insertFromPaste');
+      angularBoundValue = quillInternalModel;
+      if (angularBoundValue.length > 0) {
+        sendWrap.classList.remove('disabled');
+      }
+    });
+
+    sendBtn.addEventListener('click', () => {
+      if (sendWrap.classList.contains('disabled') || !angularBoundValue) {
+        return; // Ignored when Angular model is empty or wrapper is disabled!
+      }
+      sentPayload = angularBoundValue;
+      editor.replaceChildren();
+    });
+
+    const longPrompt = 'あ'.repeat(4106) + '\n' + 'い'.repeat(4106);
+    const res = await runDomSubmitPromptInWebSession('gemini', longPrompt);
+
+    observer.disconnect();
+    window.removeEventListener('gemini-gravity:wakeup', onWakeup);
+    document.documentElement.removeAttribute('data-gg-core-bridge');
+    document.documentElement.removeAttribute('data-gemini-gravity-active');
+    document.documentElement.removeAttribute('data-gemini-permissions-active');
+
+    expect(res.ok).toBe(true);
+    expect(res.submitMethod).toBe('button');
+    expect(res.submitVerified).toBe(true);
+    expect(wakeupCount).toBeGreaterThan(0);
+    expect(sentPayload.length).toBe(8212);
+  });
 });

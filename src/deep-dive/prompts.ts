@@ -473,7 +473,7 @@ export function buildSinglePassDeepDivePrompt(input: SinglePassDeepDivePromptInp
       ? input.seedItems
           .map(
             (item, idx) =>
-              `[Seed ${idx + 1}] ${item.title}\nURL: ${item.url}\n抜粋:\n${item.content.slice(0, 3200)}`
+              `[Seed ${idx + 1}] ${item.title}\nURL: ${item.url}\n抜粋:\n${item.content.slice(0, 1800)}`
           )
           .join('\n\n')
       : '指定なし（公式ドキュメント・RFC・GitHubリポジトリ・信頼できる一次技術情報を優先して調査。複合トピックや実践スキル題材の場合は、基盤ツールの公式仕様と実践設計パターンを組み合わせて構成すること）';

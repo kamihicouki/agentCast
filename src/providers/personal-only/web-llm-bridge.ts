@@ -137,6 +137,32 @@ export async function runDomSubmitPromptInWebSession(
     const submitNonChatSelector =
       'bard-sidenav, side-navigation-content, [data-test-id="side-nav-container"], nav, aside, header, .cdk-overlay-container, .cdk-overlay-pane, [role="dialog"], [role="alertdialog"], [role="alert"], [role="status"], [role="menu"], snack-bar-container, simple-snack-bar, mat-snack-bar-container, [data-test-id*="notification"], [data-test-id*="toast"], [data-test-id*="banner"], [data-test-id*="background-task"], [data-test-id*="confirmation"]';
 
+    // Cooperate with Gemini Gravity / gemini-permissions page-bridge.js (v4.19.8+ / v4.21+) so background
+    // /app tabs keep requestAnimationFrame, ResizeObserver, IntersectionObserver & Angular Zone.js alive.
+    const emitGeminiBackgroundWakeup = () => {
+      if (provider !== 'gemini') return;
+      try {
+        document.documentElement?.setAttribute('data-gemini-gravity-active', 'true');
+        document.documentElement?.setAttribute('data-gemini-permissions-active', 'true');
+        if (typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+          window.dispatchEvent(new CustomEvent('gemini-gravity:wakeup'));
+          window.dispatchEvent(new CustomEvent('gemini-permissions:wakeup'));
+        }
+      } catch {
+        // Ignore
+      }
+    };
+    emitGeminiBackgroundWakeup();
+
+    const isTrulyForegroundFocused = (): boolean => {
+      if (isJsdom) return false;
+      if (document.visibilityState !== 'visible') return false;
+      if (document.documentElement?.hasAttribute('data-gg-core-bridge')) {
+        if (typeof document.hasFocus === 'function' && !document.hasFocus()) return false;
+      }
+      return true;
+    };
+
     const isVisible = (el: Element | null): el is HTMLElement => {
       if (!(el instanceof HTMLElement) || el.isConnected === false) return false;
       if (el.getAttribute('aria-hidden') === 'true') return false;
@@ -151,7 +177,7 @@ export async function runDomSubmitPromptInWebSession(
       ) {
         return false;
       }
-      if (!isJsdom && document.visibilityState === 'visible') {
+      if (isTrulyForegroundFocused()) {
         const rect = el.getBoundingClientRect();
         if (rect.width === 0 && rect.height === 0) return false;
       }
@@ -164,8 +190,7 @@ export async function runDomSubmitPromptInWebSession(
       if (el.getAttribute('aria-disabled') === 'true') return false;
       if (el.closest(`[aria-disabled="true"], ${submitNonChatSelector}`)) return false;
       if (
-        !isJsdom &&
-        document.visibilityState === 'visible' &&
+        isTrulyForegroundFocused() &&
         typeof (el as HTMLElement & { checkVisibility?: (opts?: Record<string, boolean>) => boolean })
           .checkVisibility === 'function'
       ) {
@@ -233,7 +258,8 @@ export async function runDomSubmitPromptInWebSession(
       if (String(btn.getAttribute('aria-disabled') || '').toLowerCase() === 'true') return true;
       if (
         btn.classList.contains('disabled') ||
-        btn.classList.contains('mat-mdc-button-disabled')
+        btn.classList.contains('mat-mdc-button-disabled') ||
+        Boolean(btn.closest('[aria-disabled="true"], .send-button-container.disabled, .disabled'))
       ) {
         return true;
       }
@@ -349,7 +375,44 @@ export async function runDomSubmitPromptInWebSession(
       }
     };
 
-    const setComposerText = (el: HTMLElement, text: string) => {
+    const emitComposerInputSignals = (el: HTMLElement, normalized: string) => {
+      el.classList.remove('ql-blank');
+      placeCaretAtEnd(el);
+      emitGeminiBackgroundWakeup();
+
+      // Never dispatch cancelable beforeinput(insertText) or synthetic ClipboardEvent('paste') on non-empty Quill:
+      // in unfocused tabs Quill's paste/beforeinput handler appends or corrupts Delta.
+      // Instead, after Quill's MutationObserver microtask has ingested the <p> nodes, emit insertFromPaste input + change + keyup
+      // (matching gemini-permissions origin/main writeMultilinePromptToGeminiComposer & agentCast origin/main).
+      try {
+        el.dispatchEvent(
+          new InputEvent('input', {
+            bubbles: true,
+            composed: true,
+            cancelable: false,
+            inputType: 'insertFromPaste',
+            data: normalized,
+          })
+        );
+      } catch {
+        el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+      }
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+      try {
+        el.dispatchEvent(
+          new KeyboardEvent('keyup', {
+            key: ' ',
+            code: 'Space',
+            bubbles: true,
+            composed: true,
+          })
+        );
+      } catch {
+        // Ignore
+      }
+    };
+
+    const setComposerText = async (el: HTMLElement, text: string): Promise<void> => {
       const normalized = text.replace(/\r\n/g, '\n');
       try {
         el.focus();
@@ -373,7 +436,8 @@ export async function runDomSubmitPromptInWebSession(
       }
 
       // Trusted-Types-safe Quill / ProseMirror / Angular rich-textarea hydration:
-      // Build <p> per line, clear .ql-blank, move Selection caret to end, and emit composed InputEvents.
+      // 1. Replace children with <p> per line (never innerHTML or multiline execCommand).
+      // 2. Yield microtask + short tick so Quill's MutationObserver ingests the DOM into Quill's internal Delta BEFORE input fires!
       const lines = normalized.split('\n');
       const frag = document.createDocumentFragment();
       for (const line of lines) {
@@ -388,81 +452,29 @@ export async function runDomSubmitPromptInWebSession(
       if (typeof el.replaceChildren === 'function') {
         el.replaceChildren(frag);
       } else {
-        el.textContent = '';
+        while (el.firstChild) el.removeChild(el.firstChild);
         el.appendChild(frag);
       }
 
-      el.classList.remove('ql-blank');
-      placeCaretAtEnd(el);
+      // Flush Quill MutationObserver microtask & Angular Zone tick before notifying Angular's input listener
+      await Promise.resolve();
+      await wait(d(40));
 
-      try {
-        el.dispatchEvent(
-          new InputEvent('beforeinput', {
-            bubbles: true,
-            cancelable: true,
-            composed: true,
-            inputType: 'insertText',
-            data: normalized,
-          })
-        );
-      } catch {
-        // Ignore
-      }
-      try {
-        el.dispatchEvent(
-          new InputEvent('input', {
-            bubbles: true,
-            composed: true,
-            inputType: 'insertText',
-            data: normalized,
-          })
-        );
-      } catch {
-        el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
-      }
-      el.dispatchEvent(new Event('change', { bubbles: true }));
-      try {
-        el.dispatchEvent(
-          new KeyboardEvent('keyup', {
-            key: ' ',
-            code: 'Space',
-            bubbles: true,
-            composed: true,
-          })
-        );
-      } catch {
-        // Ignore
-      }
-    };
-
-    const tryClipboardPasteHydration = (el: HTMLElement, text: string) => {
-      if (el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement) return;
-      const normalized = text.replace(/\r\n/g, '\n');
-      try {
-        el.focus();
-        if (typeof DataTransfer === 'function' && typeof ClipboardEvent === 'function') {
-          const dt = new DataTransfer();
-          dt.setData('text/plain', normalized);
-          const sel = window.getSelection();
-          const range = document.createRange();
-          range.selectNodeContents(el);
-          sel?.removeAllRanges();
-          sel?.addRange(range);
-          el.dispatchEvent(
-            new ClipboardEvent('paste', {
-              bubbles: true,
-              cancelable: true,
-              composed: true,
-              clipboardData: dt,
-            })
-          );
+      // In real browser (non-jsdom), perform a 1-space native Blink edit + delete backspace nudge at end caret
+      // so Quill emits a genuine 'user'-source text-change without changing text or inserting newlines.
+      if (!isJsdom && typeof document.execCommand === 'function') {
+        try {
+          el.focus();
+          placeCaretAtEnd(el);
+          if (document.execCommand('insertText', false, ' ')) {
+            document.execCommand('delete', false);
+          }
+        } catch {
+          // Ignore if execCommand is restricted
         }
-      } catch {
-        // Ignore if DataTransfer/ClipboardEvent constructor unsupported
       }
-      if (getComposerLength(el) < Math.max(1, Math.floor(normalized.trim().length * 0.5))) {
-        setComposerText(el, normalized);
-      }
+
+      emitComposerInputSignals(el, normalized);
     };
 
     const findEnabledSendButton = (): HTMLButtonElement | null => {
@@ -653,19 +665,23 @@ export async function runDomSubmitPromptInWebSession(
       return false;
     };
 
-    setComposerText(composer, promptText);
+    await setComposerText(composer, promptText);
+    const normalizedPrompt = promptText.replace(/\r\n/g, '\n');
     let submittedLen = getComposerLength(composer);
 
     // Wait up to 4s for Angular/Quill/React change detection to flip Mic/disabled -> active Send button
     let sendBtn: HTMLButtonElement | null = null;
     for (let i = 0; i < 16; i++) {
-      await wait(d(250));
+      if (i % 2 === 0) emitGeminiBackgroundWakeup();
       sendBtn = findEnabledSendButton();
       if (sendBtn) break;
       if (i === 5 && provider === 'gemini') {
-        tryClipboardPasteHydration(composer, promptText);
+        emitComposerInputSignals(composer, normalizedPrompt);
         submittedLen = getComposerLength(composer) || submittedLen;
       }
+      await wait(d(200));
+      sendBtn = findEnabledSendButton();
+      if (sendBtn) break;
     }
 
     let submitMethod: 'button' | 'enter' = 'enter';
@@ -688,8 +704,10 @@ export async function runDomSubmitPromptInWebSession(
     const isComposerStillUnsent = () =>
       submittedLen > 0 && getComposerLength(composer!) >= Math.floor(submittedLen * 0.8);
 
-    // Strategy 2: Re-query enabled Send button and perform direct .click() if composer still holds full text
+    // Strategy 2: Re-sync composer signals, pulse background wakeup, and perform direct .click() if still unsent
     if (!submitVerified && (submitMethod === 'enter' || isComposerStillUnsent())) {
+      emitComposerInputSignals(composer, normalizedPrompt);
+      await wait(d(80));
       const retryBtn = findEnabledSendButton();
       if (retryBtn) {
         submitMethod = 'button';
@@ -814,6 +832,28 @@ export function runDomReadWebSessionState(
       '[data-test-id*="confirmation"]',
     ].join(', ');
 
+    if (provider === 'gemini') {
+      try {
+        document.documentElement?.setAttribute('data-gemini-gravity-active', 'true');
+        document.documentElement?.setAttribute('data-gemini-permissions-active', 'true');
+        if (typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+          window.dispatchEvent(new CustomEvent('gemini-gravity:wakeup'));
+          window.dispatchEvent(new CustomEvent('gemini-permissions:wakeup'));
+        }
+      } catch {
+        // Ignore
+      }
+    }
+
+    const isTrulyForegroundFocused = (): boolean => {
+      if (isJsdom) return false;
+      if (document.visibilityState !== 'visible') return false;
+      if (document.documentElement?.hasAttribute('data-gg-core-bridge')) {
+        if (typeof document.hasFocus === 'function' && !document.hasFocus()) return false;
+      }
+      return true;
+    };
+
     const isVisible = (el: Element | null): boolean => {
       if (!(el instanceof HTMLElement) || el.isConnected === false) return false;
       if (el.getAttribute('aria-hidden') === 'true') return false;
@@ -828,7 +868,7 @@ export function runDomReadWebSessionState(
       ) {
         return false;
       }
-      if (!isJsdom && document.visibilityState === 'visible') {
+      if (isTrulyForegroundFocused()) {
         const rect = el.getBoundingClientRect();
         if (rect.width === 0 && rect.height === 0) return false;
       }
@@ -844,8 +884,7 @@ export function runDomReadWebSessionState(
       if (htmlEl.getAttribute('aria-disabled') === 'true') return false;
       if (htmlEl.closest(`[aria-disabled="true"], ${nonChatChromeSelector}`)) return false;
       if (
-        !isJsdom &&
-        document.visibilityState === 'visible' &&
+        isTrulyForegroundFocused() &&
         typeof (htmlEl as HTMLElement & { checkVisibility?: (opts?: Record<string, boolean>) => boolean })
           .checkVisibility === 'function'
       ) {
@@ -1395,8 +1434,18 @@ export function runDomReadWebSessionState(
       }
     }
 
+    let bannerHint = '';
+    if (!hasModelResponse && !isGenerating) {
+      const alertEl = document.querySelector(
+        'mat-dialog-container, [role="alertdialog"], snack-bar-container, simple-snack-bar, mat-snack-bar-container'
+      );
+      if (alertEl && isVisible(alertEl)) {
+        const rawAlert = (alertEl.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 72);
+        if (rawAlert) bannerHint = ` alert="${rawAlert}"`;
+      }
+    }
     const hasChatPath = /\/(?:u\/\d+\/)?(?:app|c)\/[a-zA-Z0-9_-]+/.test(window.location.pathname);
-    const debugInfo = `chatPath=${hasChatPath} mr=${hasModelResponse} count=${responseCount} gen=${isGenerating} think=${isThinking} ui=${hasCompletionUi} draft=${composerDraftLength}`;
+    const debugInfo = `chatPath=${hasChatPath} mr=${hasModelResponse} count=${responseCount} gen=${isGenerating} think=${isThinking} ui=${hasCompletionUi} draft=${composerDraftLength}${bannerHint}`;
 
     return {
       ok: true,
@@ -2925,7 +2974,105 @@ export async function runPromptViaWebSession(
   const targetUrl =
     provider === 'chatgpt' ? 'https://chatgpt.com/' : 'https://gemini.google.com/app';
 
+  const runMainWorldGeminiSubmitNudge = async (targetTabId: number): Promise<boolean> => {
+    if (provider !== 'gemini') return false;
+    try {
+      const execRes = await chrome.scripting.executeScript({
+        target: { tabId: targetTabId },
+        world: 'MAIN',
+        func: async () => {
+          const waitMs = (ms: number) => new Promise((r) => setTimeout(r, ms));
+          try {
+            const g = globalThis as unknown as {
+              __geminiPermissionsPageBridge?: { pulse?: () => void };
+              ng?: { getComponent?: (el: Element) => Record<string, unknown> | null };
+            };
+            g.__geminiPermissionsPageBridge?.pulse?.();
+            const editor = document.querySelector<HTMLElement>(
+              'rich-textarea .ql-editor[contenteditable="true"], .ql-editor[contenteditable="true"]'
+            );
+            if (!editor) return false;
+            const text = (editor.innerText || editor.textContent || '').replace(/\u200B/g, '').trim();
+            if (!text) return true;
+
+            // Sync MAIN-world Quill instance if attached to .ql-container
+            const qlContainer = editor.closest('.ql-container') as
+              | (HTMLElement & { __quill?: { update?: (source?: string) => void } })
+              | null;
+            qlContainer?.__quill?.update?.('user');
+
+            editor.focus();
+            editor.dispatchEvent(
+              new InputEvent('input', {
+                bubbles: true,
+                composed: true,
+                cancelable: false,
+                inputType: 'insertFromPaste',
+                data: text,
+              })
+            );
+            await waitMs(120);
+
+            const scope =
+              document.querySelector('input-area-v2, .input-area-container, main') || document;
+            const btns = Array.from(
+              scope.querySelectorAll<HTMLButtonElement>(
+                'button.send-button, button[aria-label*="プロンプトを送信"], button[aria-label*="送信"], button[aria-label*="Send" i]'
+              )
+            );
+            for (const btn of btns) {
+              const label = `${btn.getAttribute('aria-label') || ''} ${btn.getAttribute('mattooltip') || ''}`;
+              if (
+                btn.disabled ||
+                btn.getAttribute('aria-disabled') === 'true' ||
+                btn.classList.contains('disabled') ||
+                btn.classList.contains('mat-mdc-button-disabled') ||
+                /(?:音声|マイク|mic|voice|live|停止|stop)/i.test(label)
+              ) {
+                continue;
+              }
+              btn.click();
+              await waitMs(250);
+              const afterLen = (editor.innerText || editor.textContent || '')
+                .replace(/\u200B/g, '')
+                .trim().length;
+              if (afterLen < Math.floor(text.length * 0.25)) return true;
+            }
+
+            // Fallback: Enter key in MAIN world
+            editor.dispatchEvent(
+              new KeyboardEvent('keydown', {
+                key: 'Enter',
+                code: 'Enter',
+                keyCode: 13,
+                which: 13,
+                bubbles: true,
+                cancelable: true,
+                composed: true,
+              })
+            );
+            await waitMs(250);
+            const finalLen = (editor.innerText || editor.textContent || '')
+              .replace(/\u200B/g, '')
+              .trim().length;
+            return finalLen < Math.floor(text.length * 0.25);
+          } catch {
+            return false;
+          }
+        },
+      });
+      return Boolean(execRes?.[0]?.result);
+    } catch {
+      return false;
+    }
+  };
+
   options?.onProgress?.('タブを開いています...');
+  const prevActiveTabs = await chrome.tabs
+    .query({ active: true, currentWindow: true })
+    .catch(() => []);
+  const prevActiveTabId = prevActiveTabs?.[0]?.id;
+
   const tab = await chrome.tabs.create({ url: targetUrl, active: false });
   if (!tab.id) {
     throw new Error('バックグラウンドタブの作成に失敗しました。');
@@ -2947,6 +3094,14 @@ export async function runPromptViaWebSession(
       throw new Error(submitPayload?.error || 'Webセッションへのプロンプト送信に失敗しました。');
     }
 
+    // If Isolated-World submit returned unverified on Gemini, immediately nudge MAIN-world Quill/Zone.js
+    if (!submitPayload.submitVerified && provider === 'gemini') {
+      const nudged = await runMainWorldGeminiSubmitNudge(tab.id);
+      if (nudged) {
+        submitPayload.submitVerified = true;
+      }
+    }
+
     // Poll from the Service Worker (immune to background-tab setTimeout throttling and long-pending executeScript)
     const POLL_INTERVAL_MS = 1500;
     const TOTAL_TIMEOUT_MS = 360_000;
@@ -2961,6 +3116,7 @@ export async function runPromptViaWebSession(
     let everSawGeneratingOrThinking = false;
     let lastDebugInfo = '';
     let recoverySubmitAttempted = false;
+    let foregroundRescueAttempted = false;
     const minUnsentDraftChars = Math.min(24, Math.max(8, Math.floor(prompt.trim().length * 0.4)));
 
     while (Date.now() - startTime < TOTAL_TIMEOUT_MS) {
@@ -3015,21 +3171,30 @@ export async function runPromptViaWebSession(
         !pollState.isThinking &&
         (pollState.composerDraftLength ?? 0) >= minUnsentDraftChars;
 
-      // Cold background-tab recovery: if Angular finished hydrating late and the prompt is still sitting in the composer, re-submit once
+      // Tier-2 Cold background-tab recovery (7.5s): re-hydrate + MAIN-world Quill/Zone.js nudge
       if (!recoverySubmitAttempted && elapsedMs >= 7_500 && draftStillSittingInComposer) {
         recoverySubmitAttempted = true;
         options?.onProgress?.('バックグラウンド送信を再試行中...');
         try {
-          const retryExec = await chrome.scripting.executeScript({
-            target: { tabId: tab.id },
-            func: runDomSubmitPromptInWebSession,
-            args: [provider, prompt],
-          });
-          const retryPayload = retryExec?.[0]?.result;
-          if (retryPayload?.ok) {
-            submitPayload.submitMethod = retryPayload.submitMethod ?? submitPayload.submitMethod;
-            submitPayload.submitVerified =
-              Boolean(retryPayload.submitVerified) || Boolean(submitPayload.submitVerified);
+          const nudged = await runMainWorldGeminiSubmitNudge(tab.id);
+          if (nudged) {
+            submitPayload.submitVerified = true;
+          } else {
+            const retryExec = await chrome.scripting.executeScript({
+              target: { tabId: tab.id },
+              func: runDomSubmitPromptInWebSession,
+              args: [provider, prompt],
+            });
+            const retryPayload = retryExec?.[0]?.result;
+            if (retryPayload?.ok) {
+              submitPayload.submitMethod = retryPayload.submitMethod ?? submitPayload.submitMethod;
+              submitPayload.submitVerified =
+                Boolean(retryPayload.submitVerified) || Boolean(submitPayload.submitVerified);
+            }
+            if (!submitPayload.submitVerified) {
+              const nudgedAfter = await runMainWorldGeminiSubmitNudge(tab.id);
+              if (nudgedAfter) submitPayload.submitVerified = true;
+            }
           }
         } catch {
           // Continue polling
@@ -3037,7 +3202,45 @@ export async function runPromptViaWebSession(
         continue;
       }
 
-      if (recoverySubmitAttempted && elapsedMs >= 32_000 && draftStillSittingInComposer) {
+      // Tier-3 Foreground compositor wakeup rescue (16s): if background tab occlusion still blocked submission,
+      // briefly focus the tab for 900ms to flush Blink compositor/Quill/Zone.js, click Send, and restore user's tab.
+      if (
+        recoverySubmitAttempted &&
+        !foregroundRescueAttempted &&
+        elapsedMs >= 16_000 &&
+        draftStillSittingInComposer
+      ) {
+        foregroundRescueAttempted = true;
+        options?.onProgress?.('タブを起床させて送信を完了しています...');
+        try {
+          await chrome.tabs.update(tab.id, { active: true }).catch(() => {});
+          await sleep(450);
+          const nudgedFg = await runMainWorldGeminiSubmitNudge(tab.id);
+          if (nudgedFg) {
+            submitPayload.submitVerified = true;
+          } else {
+            const fgExec = await chrome.scripting.executeScript({
+              target: { tabId: tab.id },
+              func: runDomSubmitPromptInWebSession,
+              args: [provider, prompt],
+            });
+            const fgPayload = fgExec?.[0]?.result;
+            if (fgPayload?.ok && fgPayload.submitVerified) {
+              submitPayload.submitVerified = true;
+            }
+          }
+          await sleep(350);
+        } catch {
+          // Ignore
+        } finally {
+          if (typeof prevActiveTabId === 'number' && prevActiveTabId !== tab.id) {
+            await chrome.tabs.update(prevActiveTabId, { active: true }).catch(() => {});
+          }
+        }
+        continue;
+      }
+
+      if (foregroundRescueAttempted && elapsedMs >= 32_000 && draftStillSittingInComposer) {
         const diag = [
           `method=${submitPayload.submitMethod ?? 'unknown'}`,
           `verified=${String(submitPayload.submitVerified ?? false)}`,
