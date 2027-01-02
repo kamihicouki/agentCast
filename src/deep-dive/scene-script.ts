@@ -403,11 +403,26 @@ export function normalizeLlmSceneScriptPayload(
   ].filter(isPlainRecord);
   const mergedMeta: Record<string, unknown> = Object.assign({}, ...rawMetaCandidates.reverse());
 
-  const rawScenesArr = Array.isArray(doc.scenes)
-    ? doc.scenes
-    : Array.isArray(prev?.scenes)
-      ? (prev!.scenes as unknown[])
-      : [];
+  const unwrapScenesCollection = (val: unknown): unknown[] => {
+    if (Array.isArray(val)) return val;
+    if (isPlainRecord(val)) {
+      return Object.entries(val)
+        .filter(([, v]) => isPlainRecord(v))
+        .map(([k, v]) => {
+          const rec = v as Record<string, unknown>;
+          const guessedType = normalizeSceneType(rec.type ?? rec.sceneType ?? rec.scene_type ?? k);
+          return {
+            ...rec,
+            sceneId: pickStr(rec.sceneId, rec.scene_id, rec.id, k),
+            ...(guessedType ? { type: guessedType } : {}),
+          };
+        });
+    }
+    return [];
+  };
+  const primaryScenesArr = unwrapScenesCollection(doc.scenes);
+  const rawScenesArr =
+    primaryScenesArr.length > 0 ? primaryScenesArr : unwrapScenesCollection(prev?.scenes);
   const rawChaptersArr = Array.isArray(doc.chapters)
     ? doc.chapters
     : Array.isArray(prev?.chapters)
@@ -654,9 +669,11 @@ export function normalizeLlmSceneScriptPayload(
             ? 'javascript'
             : rawLang === 'py'
               ? 'python'
-              : rawLang === 'sh' || rawLang === 'shell'
+              : rawLang === 'sh' || rawLang === 'shell' || rawLang === 'zsh' || rawLang === 'cli' || rawLang === 'text' || rawLang === 'markdown' || rawLang === 'md'
                 ? 'bash'
-                : 'typescript';
+                : rawLang === 'c' || rawLang === 'cpp' || rawLang === 'c++' || rawLang === 'zig'
+                  ? 'rust'
+                  : 'typescript';
 
       let rawSnaps = Array.isArray(scRaw.snapshots)
         ? scRaw.snapshots.filter(isPlainRecord)
@@ -888,13 +905,54 @@ export function normalizeLlmSceneScriptPayload(
     }
   });
 
+  // Extract nested chapter beats/turns before deciding if payload has dialogue
+  const extractNestedBeatsFromChapters = (chArr: unknown[]): unknown[] => {
+    const out: unknown[] = [];
+    chArr.forEach((cRaw, ci) => {
+      if (!isPlainRecord(cRaw)) return;
+      const chId = pickStr(cRaw.chapterId, cRaw.chapter_id, cRaw.id, `ch-${String(ci + 1).padStart(2, '0')}`);
+      const nested = Array.isArray(cRaw.beats)
+        ? cRaw.beats
+        : Array.isArray(cRaw.turns)
+          ? cRaw.turns
+          : [];
+      nested.forEach((item) => {
+        if (isPlainRecord(item)) {
+          out.push({ chapterId: chId, ...item });
+        }
+      });
+    });
+    return out;
+  };
+
+  const directBeats =
+    Array.isArray(doc.beats) && doc.beats.length > 0
+      ? doc.beats
+      : Array.isArray(prev?.beats) && (prev!.beats as unknown[]).length > 0
+        ? (prev!.beats as unknown[])
+        : [];
+  const rawBeatsArr =
+    directBeats.length > 0 ? directBeats : extractNestedBeatsFromChapters(rawChaptersArr);
+
   if (normalizedScenes.length === 0) {
-    return {
-      ...doc,
-      schemaVersion: '1.0',
-      episodeMeta,
-      sources: normalizedSources,
-    };
+    if (rawBeatsArr.length >= 2) {
+      normalizedScenes.push({
+        sceneId: 'sc-spot-fallback',
+        type: 'source_spotlight',
+        sourceRefId: defaultSourceRefId,
+        sectionHeading: `${keyword} — Core Design & Key Takeaways`,
+        verbatimQuote: `${focusAngle}（${normalizedSources[0].title}）`,
+        highlights: [keyword, focusAngle],
+        regions: [{ regionId: 'reg-1', label: 'Key Point', xPct: 6, yPct: 28, wPct: 88, hPct: 54 }],
+      });
+    } else {
+      return {
+        ...doc,
+        schemaVersion: '1.0',
+        episodeMeta,
+        sources: normalizedSources,
+      };
+    }
   }
 
   const sceneById = new Map<string, Record<string, unknown>>();
@@ -934,13 +992,6 @@ export function normalizeLlmSceneScriptPayload(
 
   const chapterOrderMap = new Map<string, number>();
   normalizedChapters.forEach((c, idx) => chapterOrderMap.set(c.chapterId, idx));
-
-  // 5. Normalize beats[]
-  const rawBeatsArr = Array.isArray(doc.beats)
-    ? doc.beats
-    : Array.isArray(prev?.beats)
-      ? (prev!.beats as unknown[])
-      : [];
 
   const codeMorphUseCounts = new Map<string, number>();
   const normalizedBeatsPrelim: Array<{ beat: Record<string, unknown>; chOrder: number; origIdx: number }> = [];
@@ -1161,6 +1212,17 @@ export function normalizeLlmSceneScriptPayload(
     ...item.beat,
     beatId: `beat-${String(idx + 1).padStart(2, '0')}`,
   }));
+
+  if (sortedBeats.length === 2) {
+    const lastB = sortedBeats[1];
+    sortedBeats.push({
+      ...lastB,
+      beatId: 'beat-03',
+      speaker: lastB.speaker === 'kai' ? 'mio' : 'kai',
+      spokenText: `ここまでの${keyword}の設計思想と運用ポイントを整理すると、${focusAngle}を軸に使い分けるのが実践的ですね。`,
+      subtitleText: `まとめ：${keyword} の実践判断基準`,
+    });
+  }
 
   // Ensure every chapter has >= 1 beat AND at least 2 chapters exist
   if (sortedBeats.length >= 2) {

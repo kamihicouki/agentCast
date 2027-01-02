@@ -1203,7 +1203,9 @@ export function runDomReadWebSessionState(
         // While streaming a Markdown dossier before the sentinel arrives, prefer longer full-message text over tiny embedded JSON snippets
         score = 150 + Math.min(txt.length, 500000) / 1000000;
       } else if (info.complete && info.hasScriptKeys) {
-        score = 400 + Math.min(txt.length, 500000) / 1000000;
+        const isPureJson =
+          strippedForJsonCheck.startsWith('{') && strippedForJsonCheck.endsWith('}');
+        score = (isPureJson ? 450 : 400) + Math.min(txt.length, 500000) / 1000000;
       } else if (info.complete) {
         score = 300 + Math.min(txt.length, 500000) / 1000000;
       } else if (txt.includes('{') && txt.includes('"')) {
@@ -1307,6 +1309,20 @@ export function runDomReadWebSessionState(
         }
       }
     } else if (latestResponseContainer) {
+      // Gemini Neon keeps message-actions at opacity: 0 until mouse :hover in background tabs.
+      // Check DOM presence excluding display:none / visibility:hidden / [hidden] / [aria-hidden="true"].
+      const isActionUiMounted = (el: Element | null): boolean => {
+        if (!(el instanceof HTMLElement) || el.isConnected === false) return false;
+        if (el.getAttribute('aria-hidden') === 'true') return false;
+        if (el.classList.contains('hidden') || el.classList.contains('ng-hide')) return false;
+        if (el.closest('[hidden], [inert], [aria-hidden="true"], .hidden, .ng-hide')) return false;
+        const style = window.getComputedStyle(el);
+        return (
+          style.display !== 'none' &&
+          style.visibility !== 'hidden' &&
+          style.visibility !== 'collapse'
+        );
+      };
       const completionSelectors = [
         'message-actions button',
         '.response-footer button',
@@ -1316,10 +1332,12 @@ export function runDomReadWebSessionState(
         'button[aria-label*="Good response" i]',
         'button[aria-label*="低評価"]',
         'button[aria-label*="Bad response" i]',
+        'button[data-test-id*="copy"]',
+        'button[data-test-id*="thumb"]',
       ];
       for (const sel of completionSelectors) {
         const els = Array.from(latestResponseContainer.querySelectorAll(sel));
-        if (els.some((el) => isVisible(el))) {
+        if (els.some((el) => isActionUiMounted(el))) {
           hasCompletionUi = true;
           break;
         }
@@ -1330,14 +1348,24 @@ export function runDomReadWebSessionState(
     if (provider === 'gemini') {
       const thoughtNodes = Array.from(
         chatRoot.querySelectorAll(
-          'model-thoughts, .thoughts-container, .thought-content, [data-test-id*="thought"], .thinking-container'
+          'model-thoughts, thoughts-header, .thoughts-container, .thought-content, [data-test-id*="thought"], .thinking-container'
         )
       ).filter((el) => !el.closest(nonChatChromeSelector));
-      const hasVisibleThought = thoughtNodes.some((el) => {
+      // Even when Gemini collapses .thought-content accordion (display:none) in background tabs,
+      // a mounted <model-thoughts> inside latestResponseContainer with no answer text yet means Thinking is active.
+      const hasActiveThought = thoughtNodes.some((el) => {
         const txt = (el.textContent || '').trim();
-        return txt.length > 0 && isVisible(el);
+        if (txt.length > 0 && isVisible(el)) return true;
+        if (
+          latestResponseContainer &&
+          latestResponseContainer.contains(el) &&
+          el.tagName.toLowerCase() === 'model-thoughts'
+        ) {
+          return true;
+        }
+        return false;
       });
-      if (hasVisibleThought && !bestText && !hasCompletionUi) {
+      if (hasActiveThought && !bestText && !hasCompletionUi) {
         isThinking = true;
         isGenerating = true;
       }
@@ -2798,45 +2826,72 @@ export function evaluateWebSessionPollDecision(input: WebSessionPollDecisionInpu
     return { effectiveText: '', shouldAccept: false };
   }
 
-  if (requiredSentinel) {
-    if (rawTxt.includes(requiredSentinel) && !pollState.isGenerating) {
-      if ((pollState.hasCompletionUi && stablePolls >= 1) || stablePolls >= 2) {
-        return { effectiveText: rawTxt, shouldAccept: true };
-      }
-    }
-    if (rawTxt.includes(requiredSentinel) && stablePolls >= 5) {
+  // 1. Explicit sentinel fast-accept (works for both Markdown and JSON)
+  if (requiredSentinel && rawTxt.includes(requiredSentinel)) {
+    if (!pollState.isGenerating && ((pollState.hasCompletionUi && stablePolls >= 1) || stablePolls >= 2)) {
       return { effectiveText: rawTxt, shouldAccept: true };
     }
-    if (pollState.isGenerating || elapsedMs < 45_000 || stablePolls < 14) {
-      return { effectiveText: rawTxt, shouldAccept: false };
+    if (stablePolls >= 5) {
+      return { effectiveText: rawTxt, shouldAccept: true };
     }
   }
 
   const meetsJsonRequirement =
     pollState.hasCompleteJson && (!requireScriptKeys || Boolean(pollState.hasScriptKeys));
 
-  // Fast completion: valid balanced JSON (with required script keys when requested) + generation finished
-  if (meetsJsonRequirement && !pollState.isGenerating) {
-    if ((pollState.hasCompletionUi && stablePolls >= 1) || stablePolls >= 2) {
+  // 2. Self-delimiting valid JSON fast-completion (never blocked if LLM omitted an optional trailing sentinel)
+  if (meetsJsonRequirement && (!requiredSentinel || requireScriptKeys)) {
+    if (!pollState.isGenerating && ((pollState.hasCompletionUi && stablePolls >= 1) || stablePolls >= 2)) {
+      return { effectiveText: rawTxt, shouldAccept: true };
+    }
+    if (stablePolls >= 5) {
       return { effectiveText: rawTxt, shouldAccept: true };
     }
   }
 
-  // Guard against false-positive isGenerating selector when complete JSON has stabilized
-  if (meetsJsonRequirement && stablePolls >= 5) {
-    return { effectiveText: rawTxt, shouldAccept: true };
+  // If caller explicitly demanded a Markdown sentinel (requireScriptKeys === false), give streaming time before falling back
+  if (requiredSentinel && !requireScriptKeys && !rawTxt.includes(requiredSentinel)) {
+    if (pollState.isGenerating && stablePolls < 14) {
+      return { effectiveText: rawTxt, shouldAccept: false };
+    }
+    if (!pollState.isGenerating && elapsedMs < 20_000 && stablePolls < 6) {
+      return { effectiveText: rawTxt, shouldAccept: false };
+    }
   }
 
-  const hasScriptKeywordHint = rawTxt.includes('"chapters"') || rawTxt.includes('"turns"');
+  const hasScriptKeywordHint =
+    rawTxt.includes('"chapters"') ||
+    rawTxt.includes('"turns"') ||
+    (rawTxt.includes('"scenes"') && rawTxt.includes('"beats"'));
   const hasActualResponseContainer = pollState.hasModelResponse !== false;
 
-  // Fallback when response is not strict JSON (e.g. minor syntax quirk repairable by json-repair)
-  if (!pollState.isGenerating && rawTxt.includes('{') && rawTxt.includes('}')) {
-    if (!requireScriptKeys || pollState.hasScriptKeys || hasScriptKeywordHint) {
-      if ((pollState.hasCompletionUi && stablePolls >= 3) || stablePolls >= 12) {
+  // 3. Non-script mode (Markdown dossier / plain text / generic digest):
+  //    Accept cleanly regardless of whether braces ({ / }) or hover-only completion UI exist!
+  if (!requireScriptKeys) {
+    if (!pollState.isGenerating) {
+      const neededStable = requiredSentinel ? (pollState.hasCompletionUi ? 5 : 7) : pollState.hasCompletionUi ? 2 : 5;
+      if (hasActualResponseContainer && rawTxt.trim().length >= 40 && stablePolls >= neededStable) {
         return { effectiveText: rawTxt, shouldAccept: true };
       }
-    } else if (hasActualResponseContainer && elapsedMs >= 30_000) {
+      if (pollState.hasCompletionUi && stablePolls >= 4) {
+        return { effectiveText: rawTxt, shouldAccept: true };
+      }
+    } else if (hasActualResponseContainer && rawTxt.trim().length >= 120 && elapsedMs >= 30_000 && stablePolls >= 14) {
+      // Escape hatch against stuck/false-positive isGenerating after 21s of zero text change
+      return { effectiveText: rawTxt, shouldAccept: true };
+    }
+  }
+
+  // 4. Script JSON fallback when strict JSON.parse failed (minor syntax quirk repairable by json-repair)
+  if (rawTxt.includes('{') && rawTxt.includes('}')) {
+    if (pollState.hasScriptKeys || hasScriptKeywordHint) {
+      if (!pollState.isGenerating && ((pollState.hasCompletionUi && stablePolls >= 3) || stablePolls >= 6)) {
+        return { effectiveText: rawTxt, shouldAccept: true };
+      }
+      if (pollState.isGenerating && stablePolls >= 14) {
+        return { effectiveText: rawTxt, shouldAccept: true };
+      }
+    } else if (!pollState.isGenerating && hasActualResponseContainer && elapsedMs >= 30_000) {
       // Unrelated JSON/braces without script keys: wait longer so transient status/tool cards
       // never abort a podcast script that is still starting or thinking.
       if (
@@ -2848,13 +2903,9 @@ export function evaluateWebSessionPollDecision(input: WebSessionPollDecisionInpu
     }
   }
 
-  // Plain prose fallback (no JSON braces at all)
-  if (!pollState.isGenerating && pollState.hasCompletionUi && !rawTxt.includes('{')) {
-    if (!requireScriptKeys) {
-      if (stablePolls >= 4) {
-        return { effectiveText: rawTxt, shouldAccept: true };
-      }
-    } else if (hasActualResponseContainer && elapsedMs >= 30_000 && stablePolls >= 12) {
+  // 5. Plain prose fallback when requireScriptKeys was true (lets caller produce a clear JSON parse error rather than a 6-min hang)
+  if (!pollState.isGenerating && hasActualResponseContainer && elapsedMs >= 30_000) {
+    if ((pollState.hasCompletionUi && stablePolls >= 10) || (elapsedMs >= 60_000 && stablePolls >= 16)) {
       return { effectiveText: rawTxt, shouldAccept: true };
     }
   }
@@ -3064,11 +3115,22 @@ export async function runPromptViaWebSession(
     }
 
     if (!responseText) {
-      // If we timed out with a complete JSON already in hand, still use it rather than discarding
-      if (lastText && lastText.includes('{') && lastText.includes('}')) {
-        responseText = lastText;
+      const trimmedLast = (lastText || '').trim();
+      const canSalvageJson = Boolean(options?.requireScriptKeys) && trimmedLast.includes('{') && trimmedLast.length >= 120;
+      const canSalvageText = !options?.requireScriptKeys && trimmedLast.length >= 80;
+      if (canSalvageJson || canSalvageText) {
+        responseText = trimmedLast;
       } else {
-        throw new Error('Webセッションからの応答待機がタイムアウトしました。');
+        const diag = [
+          `len=${trimmedLast.length}`,
+          `stable=${stablePolls}`,
+          lastDebugInfo,
+        ]
+          .filter(Boolean)
+          .join(', ');
+        throw new Error(
+          `Webセッションからの応答待機がタイムアウトしました（${diag}）。`
+        );
       }
     }
 

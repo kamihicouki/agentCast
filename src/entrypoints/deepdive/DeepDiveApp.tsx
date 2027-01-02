@@ -994,7 +994,7 @@ function DeepDiveStudio() {
           <form className="dd-card" onSubmit={(e) => void handleStartResearch(e)}>
             <div className="dd-section-label">
               <span>new keyword deep dive</span>
-              <span>2-stage pipeline</span>
+              <span>unified 1-pass</span>
             </div>
 
             <div className="dd-field">
@@ -1350,7 +1350,7 @@ function DeepDiveStudio() {
                     className={`dd-wb-tab ${wbTab === 'dossier' ? 'is-active' : ''}`}
                     onClick={() => setWbTab('dossier')}
                   >
-                    2. stage 1 技術調査 dossier
+                    2. 技術調査 dossier
                   </button>
                   <button
                     type="button"

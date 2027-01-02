@@ -369,7 +369,7 @@ export interface ParseSceneScriptOptions {
 }
 
 export type ParseSceneScriptResult =
-  | { ok: true; script: SceneScript }
+  | { ok: true; script: SceneScript; rawParsedObj?: Record<string, unknown> }
   | {
       ok: false;
       rawJsonText: string;
@@ -432,5 +432,213 @@ export function parseAndValidateSceneScriptResponse(
     };
   }
 
-  return { ok: true, script: validated.data };
+  return {
+    ok: true,
+    script: validated.data,
+    rawParsedObj:
+      parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : undefined,
+  };
+}
+
+
+export interface SinglePassDeepDivePromptInput {
+  keyword: string;
+  focusAngle?: string;
+  seedItems?: Pick<FeedItem, 'title' | 'url' | 'content'>[];
+  episodeId: string;
+  recordedAtIso: string;
+  hostAName?: string;
+  hostBName?: string;
+}
+
+/**
+ * Unified 1-pass Deep Dive prompt (v0.11.5):
+ * Leverages Gemini/ChatGPT's native web research & internal thinking to lock in structured
+ * primary-source findings (`dossier`) and synthesize the 5-scene `SceneScript` JSON in ONE pass,
+ * eliminating the 2-tab Markdown->JSON round-trip latency and DOM sentinel fragility.
+ */
+export function buildSinglePassDeepDivePrompt(input: SinglePassDeepDivePromptInput): string {
+  const hostA = input.hostAName || 'カイ';
+  const hostB = input.hostBName || 'ミオ';
+  const kw = input.keyword.trim();
+  const currentDate = (input.recordedAtIso || new Date().toISOString()).slice(0, 10);
+  const focus =
+    (input.focusAngle || '').trim() ||
+    '解決する本質的課題、内部アーキテクチャ・プロトコル挙動、最小実装コード差分、本番運用時の罠と選定判断基準';
+
+  const seedSection =
+    input.seedItems && input.seedItems.length > 0
+      ? input.seedItems
+          .map(
+            (item, idx) =>
+              `[Seed ${idx + 1}] ${item.title}\nURL: ${item.url}\n抜粋:\n${item.content.slice(0, 3200)}`
+          )
+          .join('\n\n')
+      : '指定なし（公式ドキュメント・RFC・GitHubリポジトリ・信頼できる一次技術情報を優先して調査。複合トピックや実践スキル題材の場合は、基盤ツールの公式仕様と実践設計パターンを組み合わせて構成すること）';
+
+  const prefilledMeta = JSON.stringify({
+    episodeId: input.episodeId,
+    keyword: kw,
+    focusAngle: focus,
+    title: `[Deep Dive] ${kw} — 設計思想と実践トレードオフ`,
+    recordedAt: input.recordedAtIso,
+    fps: 30,
+    width: 1920,
+    height: 1080,
+    theme: 'dark_chassis',
+  });
+
+  return [
+    'あなたはシニアエンジニア向け技術解説動画番組「agentCast Deep Dive」のテクニカルディレクター兼スクリプトライターです。',
+    '以下の調査対象について一次技術情報を調査・整理し、1920x1080動画レンダラ用の SceneScript（schemaVersion: "1.0"）JSON を単一のJSONオブジェクトとして生成してください。',
+    '',
+    '【調査対象】',
+    `- キーワード: ${kw}`,
+    `- 深堀り観点: ${focus}`,
+    `- 基準日: ${currentDate}`,
+    '- 参照元シード:',
+    seedSection,
+    '',
+    '【絶対遵守ルール（JSON単一出力）】',
+    '1. 前置き・挨拶・謝罪・Markdown解説文は一切出力せず、必ず { から始まり } で終わる単一の有効なJSONオブジェクトのみを出力すること。"sceneScript" 等のラッパーキーで囲まないこと。',
+    '2. 先にトップレベルの "dossier" オブジェクトに技術調査の結論（本質的課題・設計転換・運用上の罠・判断基準）を簡潔に確定させ、その事実に基づいて "sources", "chapters", "scenes", "beats" を一貫して構成すること。',
+    '3. 存在しない架空URLは捏造せず、公式ドキュメントURL・GitHub URL・シードURLを使用すること。JSON文字列値の中に ```（三連バッククォート）や生の未エスケープ改行を含めないこと（コード内の改行は \\n で表現）。',
+    `4. "kai"（${hostA} / ARCHITECT：設計・内部仕様・コード差分の論理解説）と "mio"（${hostB} / REVIEWER：本番運用・エッジケース・移行判断の鋭い質問）の2人掛け合いとし、「すごいですね！」等の無意味な相槌は禁止。`,
+    '5. Dual-Mode（映像＋音声両立）規約：「これ」「ここ」等の指示代名詞単独は禁止し、「画面左のClientからTargetへの経路では…」「コード5行目のオプション指定では…」のように視覚要素と技術名を言語化すること。spokenText は 90〜220文字（生URLやバッククォート記号なし）、subtitleText は 36〜80文字の高密度要約字幕とすること。',
+    `6. chapters は 4個（01: 本質的課題と設計思想 → 02: 内部構造と一次仕様・実行トレース → 03: コード/コマンド実装とBefore/After → 04: 運用の罠とトレードオフ判断）、beats は合計 12〜16 Beats で chapters の順番通りに構成すること。`,
+    `7. scenes[] には arch_flow, source_spotlight, trace_log, code_morph, tradeoff_matrix の5種類すべてを最低1つずつ定義すること。code_morph の各 snapshots[].code は最大${MAX_CODE_LINES}行以内・1行${MAX_CODE_LINE_CHARS}文字以内を厳守し、tradeoff_matrix の各 rows[].cells の要素数は optionHeaders の列数（2〜4列）と完全一致させること。`,
+    '',
+    '【出力JSONスキーマ（全キー名・camelCase厳守）】',
+    '{',
+    '  "schemaVersion": "1.0",',
+    `  "episodeMeta": ${prefilledMeta},`,
+    '  "dossier": {',
+    '    "coreProblem": "従来手法の限界と解決したい本質的課題（2〜3文）",',
+    '    "designShift": "採用されたコアの設計思想・アーキテクチャ転換（1〜2文）",',
+    '    "operationalGotchas": ["本番運用・実践時の落とし穴1", "落とし穴2"],',
+    '    "decisionSummary": "どのような定量条件・運用要件で採用すべきかの結論"',
+    '  },',
+    '  "sources": [{ "refId": "src-1", "title": "...", "url": "https://...", "kind": "official_docs | rfc_spec | github_repo | github_pr_issue | benchmark_article", "accessedDate": "YYYY-MM-DD" }],',
+    '  "chapters": [{ "chapterId": "ch-01", "indexLabel": "01", "title": "..." }],',
+    '  "scenes": [',
+    '    { "sceneId": "sc-arch", "type": "arch_flow", "title": "...", "direction": "LR", "zones": [{"zoneId":"z1","label":"..."}], "nodes": [{"nodeId":"n1","label":"...","sublabel":"...","kind":"client|service|worker|store|queue|external","zoneId":"z1"}], "edges": [{"edgeId":"e1","from":"n1","to":"n2","protocolLabel":"...","style":"solid|dashed"}] },',
+    '    { "sceneId": "sc-spot", "type": "source_spotlight", "sourceRefId": "src-1", "sectionHeading": "...", "verbatimQuote": "...", "highlights": ["...", "..."], "regions": [{"regionId":"reg-1","label":"...","xPct":6,"yPct":28,"wPct":88,"hPct":54}] },',
+    '    { "sceneId": "sc-trace", "type": "trace_log", "title": "...", "provenance": "ILLUSTRATIVE", "layout": "protocol_exchange", "actors": ["Caller", "Target"], "entries": [{"entryId":"tr-1","timestampLabel":"+0ms","direction":"req|res|err|info","headline":"...","payload":"..."}] },',
+    '    { "sceneId": "sc-code", "type": "code_morph", "filePath": "...", "language": "bash", "runtimeTag": "...", "snapshots": [{"snapshotId":"snap-1","tabLabel":"Before","code":"..."},{"snapshotId":"snap-2","tabLabel":"After","code":"..."}] },',
+    '    { "sceneId": "sc-mat", "type": "tradeoff_matrix", "title": "...", "optionHeaders": ["従来手法", "提案手法", "代替案"], "rows": [{"rowId":"r-1","criterion":"...","cells":[{"text":"...","emphasis":"caution"},{"text":"...","emphasis":"advantage"},{"text":"...","emphasis":"neutral"}]}], "decisionRule": "..." }',
+    '  ],',
+    '  "beats": [',
+    '    { "beatId": "beat-01", "chapterId": "ch-01", "speaker": "mio", "spokenText": "...", "subtitleText": "...", "sceneId": "sc-arch", "visual": { "sceneType": "arch_flow", "activeNodeIds": ["n1"], "activeEdgeIds": ["e1"], "packetFlow": true, "dimInactive": true, "callout": { "targetNodeId": "n1", "text": "..." } } },',
+    '    { "beatId": "beat-02", "chapterId": "ch-02", "speaker": "kai", "spokenText": "...", "subtitleText": "...", "sceneId": "sc-spot", "visual": { "sceneType": "source_spotlight", "activeRegionId": "reg-1", "annotationText": "..." } },',
+    '    { "beatId": "beat-03", "chapterId": "ch-02", "speaker": "mio", "spokenText": "...", "subtitleText": "...", "sceneId": "sc-trace", "visual": { "sceneType": "trace_log", "visibleEntryIds": ["tr-1"], "activeEntryId": "tr-1", "highlightTokens": ["..."] } },',
+    '    { "beatId": "beat-04", "chapterId": "ch-03", "speaker": "kai", "spokenText": "...", "subtitleText": "...", "sceneId": "sc-code", "visual": { "sceneType": "code_morph", "snapshotId": "snap-1", "focusLineRanges": [[1, 4]], "inspectorNote": { "heading": "...", "points": ["..."] } } },',
+    '    { "beatId": "beat-05", "chapterId": "ch-04", "speaker": "mio", "spokenText": "...", "subtitleText": "...", "sceneId": "sc-mat", "visual": { "sceneType": "tradeoff_matrix", "visibleRowIds": ["r-1"], "activeRowId": "r-1", "activeOptionIndex": 1, "showDecisionRule": true } }',
+    '  ]',
+    '}',
+  ].join('\n');
+}
+
+export function buildDossierMarkdownFromScript(
+  script: SceneScript,
+  rawParsedObj?: Record<string, unknown>
+): string {
+  const dossierObj =
+    rawParsedObj &&
+    typeof rawParsedObj.dossier === 'object' &&
+    rawParsedObj.dossier !== null &&
+    !Array.isArray(rawParsedObj.dossier)
+      ? (rawParsedObj.dossier as Record<string, unknown>)
+      : undefined;
+
+  if (typeof rawParsedObj?.dossierMarkdown === 'string' && rawParsedObj.dossierMarkdown.trim().length >= 160) {
+    return rawParsedObj.dossierMarkdown.trim();
+  }
+
+  const lines: string[] = [
+    `# Technical Dossier: ${script.episodeMeta.keyword}`,
+    '',
+    `- **タイトル**: ${script.episodeMeta.title}`,
+    `- **深堀り観点**: ${script.episodeMeta.focusAngle}`,
+    `- **記録日時**: ${script.episodeMeta.recordedAt.slice(0, 10)}`,
+    '',
+    '## 1. 解決する本質的課題と設計思想（Why & Design Shift）',
+  ];
+
+  const coreProblem = typeof dossierObj?.coreProblem === 'string' ? dossierObj.coreProblem.trim() : '';
+  const designShift = typeof dossierObj?.designShift === 'string' ? dossierObj.designShift.trim() : '';
+  if (coreProblem) lines.push(`- **従来手法の課題**: ${coreProblem}`);
+  if (designShift) lines.push(`- **コアの設計転換**: ${designShift}`);
+  if (!coreProblem && !designShift) {
+    script.beats.slice(0, 2).forEach((b) => {
+      lines.push(`- **${b.speaker.toUpperCase()}**: ${b.spokenText}`);
+    });
+  }
+
+  lines.push('', '## 2. 論理アーキテクチャと実行・通信トレース（ArchFlow & Trace）');
+  for (const sc of script.scenes) {
+    if (sc.type === 'arch_flow') {
+      lines.push(`### ${sc.title}`);
+      for (const n of sc.nodes) {
+        lines.push(`- **Node [${n.nodeId}] ${n.label}** (${n.kind})${n.sublabel ? ` — ${n.sublabel}` : ''}`);
+      }
+      for (const e of sc.edges) {
+        lines.push(`- **Flow**: \`${e.from}\` → \`${e.to}\`${e.protocolLabel ? ` (${e.protocolLabel})` : ''}`);
+      }
+    } else if (sc.type === 'trace_log') {
+      lines.push(`### ${sc.title} [${sc.provenance}]`);
+      for (const entry of sc.entries) {
+        lines.push(
+          `- \`${entry.timestampLabel}\` **${(entry.direction || 'info').toUpperCase()}** ${entry.headline}${entry.payload ? ` — \`${entry.payload}\`` : ''}`
+        );
+      }
+    }
+  }
+
+  lines.push('', '## 3. 一次ソース証跡リスト（Primary Sources）');
+  for (const src of script.sources) {
+    lines.push(`- **[${src.refId}] ${src.title}** (\`${src.kind}\`, ${src.accessedDate})`);
+    lines.push(`  - URL: ${src.url}`);
+  }
+  for (const sc of script.scenes) {
+    if (sc.type === 'source_spotlight') {
+      lines.push(`  - **${sc.sectionHeading}**: "${sc.verbatimQuote}"`);
+      if (sc.highlights?.length) {
+        sc.highlights.forEach((h) => lines.push(`    - ${h}`));
+      }
+    }
+  }
+
+  lines.push('', '## 4. 実装コード・コマンド比較スナップショット（CodeMorph）');
+  for (const sc of script.scenes) {
+    if (sc.type === 'code_morph') {
+      lines.push(`### \`${sc.filePath}\` (${sc.language}${sc.runtimeTag ? ` / ${sc.runtimeTag}` : ''})`);
+      for (const snap of sc.snapshots) {
+        lines.push(`#### [${snap.snapshotId}] ${snap.tabLabel}`, '```' + sc.language, snap.code, '```');
+      }
+    }
+  }
+
+  lines.push('', '## 5. トレードオフ比較と運用・実践の勘所（TradeoffMatrix & Gotchas）');
+  for (const sc of script.scenes) {
+    if (sc.type === 'tradeoff_matrix') {
+      lines.push(`### ${sc.title}`);
+      lines.push(`- **比較軸**: 評価項目 | ${sc.optionHeaders.join(' | ')}`);
+      for (const r of sc.rows) {
+        lines.push(`  - **${r.criterion}**: ${r.cells.map((c) => `${c.text} (${c.emphasis})`).join(' / ')}`);
+      }
+      lines.push(`- **Decision Rule**: ${sc.decisionRule}`);
+    }
+  }
+  if (Array.isArray(dossierObj?.operationalGotchas)) {
+    dossierObj!.operationalGotchas.forEach((g) => {
+      if (typeof g === 'string' && g.trim()) lines.push(`- **Gotcha**: ${g.trim()}`);
+    });
+  }
+  if (typeof dossierObj?.decisionSummary === 'string' && dossierObj.decisionSummary.trim()) {
+    lines.push(`- **結論**: ${dossierObj.decisionSummary.trim()}`);
+  }
+
+  return lines.join('\n');
 }

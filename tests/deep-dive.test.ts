@@ -4,6 +4,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
+  buildDossierMarkdownFromScript,
+  buildSinglePassDeepDivePrompt,
   DOSSIER_SENTINEL,
   SCENESCRIPT_SENTINEL,
   buildStage1DossierPrompt,
@@ -375,5 +377,82 @@ describe('Gemini TTS chapter chunking for Deep Dive', () => {
     expect(chunks.length).toBeGreaterThanOrEqual(2);
     expect(chunks.length).toBeLessThanOrEqual(3);
     expect(chunks.reduce((s, c) => s + c.turns.length, 0)).toBe(24);
+  });
+});
+
+describe('Unified 1-Pass Deep Dive Pipeline & Structural Self-Healing (v0.11.5)', () => {
+  it('builds a single-pass JSON prompt and renders a complete 5-section Technical Dossier Markdown from SceneScript', () => {
+    const prompt = buildSinglePassDeepDivePrompt({
+      keyword: 'pstack skill',
+      focusAngle: '設計思想 使い方',
+      episodeId: 'dd-pstack-1',
+      recordedAtIso: '2027-01-02T01:20:00.000Z',
+    });
+    expect(prompt).toContain('pstack skill');
+    expect(prompt).toContain('"dossier"');
+    expect(prompt).toContain('"episodeMeta"');
+
+    const sample = createSampleDeepDiveScript('dd-pstack-1');
+    const md = buildDossierMarkdownFromScript(sample, {
+      dossier: {
+        coreProblem: 'GDBベースの旧pstackはSIGSTOPによる長時間フリーズを招く',
+        designShift: 'eu-stack / eBPFプロファイリングへの段階的エスカレーションSkill化',
+        operationalGotchas: ['debuginfo未導入環境ではシンボル解決が欠落する'],
+        decisionSummary: '本番レイテンシ要件が厳しい環境ではeBPF優先、死活調査時のみeu-stackを使う',
+      },
+    });
+    expect(md).toContain('# Technical Dossier:');
+    expect(md).toContain('## 1. 解決する本質的課題と設計思想');
+    expect(md).toContain('## 2. 論理アーキテクチャと実行・通信トレース');
+    expect(md).toContain('## 3. 一次ソース証跡リスト');
+    expect(md).toContain('## 4. 実装コード・コマンド比較スナップショット');
+    expect(md).toContain('## 5. トレードオフ比較と運用・実践の勘所');
+    expect(md).toContain('SIGSTOPによる長時間フリーズ');
+  });
+
+  it('heals object-keyed scenes, C/CLI language tags, nested chapters[].turns, and 2-beat payloads without failing validation', () => {
+    const quirkyLlmJson = JSON.stringify({
+      scenes: {
+        code_morph: {
+          filePath: 'stack_probe.c',
+          language: 'c',
+          code: 'int main() { return 0; }',
+        },
+      },
+      chapters: [
+        {
+          title: 'pstackの基本設計',
+          turns: [
+            {
+              speaker: 'HostA',
+              text: 'RHEL系pstackとeu-stackの違い',
+              spokenText: 'RHEL系のpstackは内部でGDBを起動するため全スレッド停止が長引きやすい点に注意が必要です。',
+            },
+            {
+              speaker: 'HostB',
+              text: '本番環境での安全な使い方',
+              spokenText: 'なるほど、だからこそ軽量なeu-stackやeBPFと使い分けるSkill設計が重要になるのですね。',
+            },
+          ],
+        },
+      ],
+    });
+
+    const res = parseAndValidateSceneScriptResponse(quirkyLlmJson, {
+      fallbackMeta: {
+        episodeId: 'dd-heal-test',
+        keyword: 'pstack skill',
+        focusAngle: '設計思想 使い方',
+        recordedAt: '2027-01-02T01:22:00.000Z',
+      },
+    });
+
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.script.episodeMeta.keyword).toBe('pstack skill');
+      expect(res.script.chapters.length).toBeGreaterThanOrEqual(2);
+      expect(res.script.beats.length).toBeGreaterThanOrEqual(3);
+      expect(res.script.scenes[0].type).toBe('code_morph');
+    }
   });
 });

@@ -74,12 +74,9 @@ import {
   synthesizeChapterWithOpenAITts,
 } from '../../providers/openai-api';
 import {
-  DOSSIER_SENTINEL,
-  SCENESCRIPT_SENTINEL,
-  buildStage1DossierPrompt,
+  buildDossierMarkdownFromScript,
+  buildSinglePassDeepDivePrompt,
   buildStage2RepairPrompt,
-  buildStage2SceneScriptPrompt,
-  extractStage1Dossier,
   parseAndValidateSceneScriptResponse,
 } from '../../deep-dive/prompts';
 import {
@@ -3208,8 +3205,9 @@ async function runDeepDiveLlmStage(
   mode: 'markdown' | 'json',
   prompt: string,
   settings: ExtensionSettings,
-  sentinel: string,
-  onProgress?: (detail: string) => void
+  sentinel?: string,
+  onProgress?: (detail: string) => void,
+  opts?: { organizeNotebook?: boolean }
 ): Promise<string> {
   await requireDataConsent();
   if (settings.aiMode === 'gemini_api') {
@@ -3224,9 +3222,11 @@ async function runDeepDiveLlmStage(
   }
   const provider = settings.aiMode === 'web_chatgpt' ? 'chatgpt' : 'gemini';
   return runPromptViaWebSession(provider, prompt, {
-    ...(provider === 'gemini' ? { notebookName: AGENTCAST_NOTEBOOK_NAME } : {}),
+    ...(provider === 'gemini' && opts?.organizeNotebook !== false
+      ? { notebookName: AGENTCAST_NOTEBOOK_NAME }
+      : {}),
     requireScriptKeys: mode === 'json',
-    requiredSentinel: sentinel,
+    ...(sentinel ? { requiredSentinel: sentinel } : {}),
     onProgress,
   });
 }
@@ -3408,7 +3408,7 @@ async function runDeepDiveBackgroundJob(opts: {
         createdAt: nowIso,
         updatedAt: nowIso,
         status: 'generating_script',
-        statusDetail: 'Stage 1/3: 一次ソース技術調査 Dossier を作成中...',
+        statusDetail: 'Stage 1/2: 一次ソース技術調査 & 5画面 SceneScript を構成中...',
         providerLabel: labels.providerLabel,
         ttsEngineLabel:
           effectiveTts === 'macos_speech'
@@ -3437,63 +3437,38 @@ async function runDeepDiveBackgroundJob(opts: {
         }
       }
 
-      // Stage 1: Primary-Source Technical Dossier
+      // Stage 1/2: Unified Single-Pass Primary Research + 5-Scene SceneScript JSON Synthesis
+      // (Avoids opening 2 separate Web Gemini tabs and prevents Markdown sentinel/UI deadlocks)
       updateDeepDiveProgress(
-        `Stage 1/3: ${labels.providerLabel} で一次ソース技術調査 Dossier を作成中...`,
-        18
+        `Stage 1/2: ${labels.providerLabel} で技術調査と 5画面 SceneScript JSON を構成中...`,
+        22
       );
-      const stage1Prompt = buildStage1DossierPrompt({
+      const unifiedPrompt = buildSinglePassDeepDivePrompt({
         keyword: opts.keyword,
         focusAngle,
         seedItems,
-        currentDateIso: nowIso,
-      });
-      const stage1Raw = await runDeepDiveLlmStage(
-        'markdown',
-        stage1Prompt,
-        settings,
-        DOSSIER_SENTINEL,
-        (detail) => {
-          updateDeepDiveProgress(`Stage 1/3 技術調査中: ${detail}`, 28);
-        }
-      );
-      const dossierMarkdown = extractStage1Dossier(stage1Raw);
-
-      // Stage 2: SceneScript v1.0 JSON Synthesis
-      updateDeepDiveProgress(
-        'Stage 2/3: 5画面 SceneScript JSON とカイ＆ミオ設計レビュー対話を合成中...',
-        45
-      );
-      placeholder.statusDetail = 'Stage 2/3: 5画面 SceneScript JSON を合成中...';
-      placeholder.updatedAt = new Date().toISOString();
-      await db.episodes.put({ ...placeholder });
-      broadcastEvent({ type: 'DEEP_DIVE_UPDATED', episodeId });
-
-      const stage2Prompt = buildStage2SceneScriptPrompt({
-        keyword: opts.keyword,
-        focusAngle,
-        dossierMarkdown,
         episodeId,
         recordedAtIso: nowIso,
         hostAName: settings.hostAName,
         hostBName: settings.hostBName,
       });
-      const stage2Raw = await runDeepDiveLlmStage(
+      const unifiedRaw = await runDeepDiveLlmStage(
         'json',
-        stage2Prompt,
+        unifiedPrompt,
         settings,
-        SCENESCRIPT_SENTINEL,
+        undefined,
         (detail) => {
-          updateDeepDiveProgress(`Stage 2/3 SceneScript合成中: ${detail}`, 55);
-        }
+          updateDeepDiveProgress(`Stage 1/2 調査・台本合成中: ${detail}`, 42);
+        },
+        { organizeNotebook: true }
       );
 
-      const dossierUrls = Array.from(
-        new Set((dossierMarkdown.match(/https?:\/\/[^\s)>\]"'`]+/gi) || []).map((u) => u.replace(/[.,;]+$/, '')))
+      const rawUrls = Array.from(
+        new Set((unifiedRaw.match(/https?:\/\/[^\s)>\]"'`\\]+/gi) || []).map((u) => u.replace(/[.,;]+$/, '')))
       );
       const fallbackUrls = [
         ...seedItems.map((item) => ({ title: item.title, url: item.url })),
-        ...dossierUrls.map((url) => ({ url })),
+        ...rawUrls.map((url) => ({ url })),
       ];
       const fallbackMeta = {
         episodeId,
@@ -3503,13 +3478,13 @@ async function runDeepDiveBackgroundJob(opts: {
         fallbackUrls,
       };
 
-      let validated = parseAndValidateSceneScriptResponse(stage2Raw, { fallbackMeta });
+      let validated = parseAndValidateSceneScriptResponse(unifiedRaw, { fallbackMeta });
       if (!validated.ok) {
-        // Stage 2.5: 1-Shot Deterministic Validation Repair (preserving Stage 2 partial fields + fallbackMeta)
-        const stage2Partial = validated.partialObj;
+        // Stage 1.5/2: 1-Shot Deterministic Validation Repair (no duplicate notebook organization, no blocking sentinel)
+        const firstPassPartial = validated.partialObj;
         updateDeepDiveProgress(
-          `Stage 2.5/3: SceneScript スキーマ不整合 (${validated.issues.length}件) を自動修復中...`,
-          62
+          `Stage 1.5/2: SceneScript スキーマ不整合 (${validated.issues.length}件) を自動修復中...`,
+          58
         );
         const repairPrompt = buildStage2RepairPrompt(
           validated.rawJsonText,
@@ -3520,14 +3495,15 @@ async function runDeepDiveBackgroundJob(opts: {
           'json',
           repairPrompt,
           settings,
-          SCENESCRIPT_SENTINEL,
+          undefined,
           (detail) => {
-            updateDeepDiveProgress(`Stage 2.5/3 スキーマ修復中: ${detail}`, 66);
-          }
+            updateDeepDiveProgress(`Stage 1.5/2 スキーマ修復中: ${detail}`, 64);
+          },
+          { organizeNotebook: false }
         );
         validated = parseAndValidateSceneScriptResponse(repairedRaw, {
           fallbackMeta,
-          previousPartial: stage2Partial,
+          previousPartial: firstPassPartial,
         });
       }
 
@@ -3536,6 +3512,10 @@ async function runDeepDiveBackgroundJob(opts: {
       }
 
       const initialHydrated = hydrateSceneScriptTiming(validated.script);
+      const dossierMarkdown = buildDossierMarkdownFromScript(
+        initialHydrated.script,
+        validated.rawParsedObj
+      );
       const chapters = convertSceneScriptToPodcastChapters(initialHydrated.script, settings);
 
       const workingEpisode: PodcastEpisode = {
@@ -3549,7 +3529,7 @@ async function runDeepDiveBackgroundJob(opts: {
         statusDetail:
           effectiveTts === 'macos_speech'
             ? undefined
-            : `Stage 3/3: チャプター 1/${chapters.length} の音声を合成中...`,
+            : `Stage 2/2: チャプター 1/${chapters.length} の音声を合成中...`,
         updatedAt: new Date().toISOString(),
       };
 
@@ -3577,7 +3557,7 @@ async function runDeepDiveBackgroundJob(opts: {
               settings,
               progressStart: 70,
               progressEnd: 96,
-              stagePrefix: 'Stage 3/3',
+              stagePrefix: 'Stage 2/2',
             })
           : { measuredChapterDurations: {} as Record<string, number>, ttsWarnings: [] as string[] };
 

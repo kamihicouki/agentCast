@@ -562,4 +562,134 @@ describe('Web session DOM submit & state reader (Gemini / ChatGPT)', () => {
     expect(state.responseText).not.toContain('以下がリクエストされた');
     expect(state.responseText).toContain('<<<END_SCENESCRIPT_JSON>>>');
   });
+
+  it('detects hasCompletionUi=true even when Gemini Neon message-actions has hover-only opacity:0 in background tabs', () => {
+    document.body.innerHTML = `
+      <main>
+        <model-response>
+          <message-content class="model-response-text">${SAMPLE_SCRIPT_JSON}</message-content>
+          <message-actions style="opacity: 0">
+            <button aria-label="コピー" style="opacity: 0">content_copy</button>
+          </message-actions>
+        </model-response>
+      </main>
+    `;
+
+    const state = runDomReadWebSessionState('gemini', 0, '');
+    expect(state.ok).toBe(true);
+    expect(state.hasCompletionUi).toBe(true);
+    expect(state.responseText.startsWith('{')).toBe(true);
+  });
+
+  it('prefers pure <pre><code> JSON over prose-wrapped model-response even without requiredSentinel', () => {
+    document.body.innerHTML = `
+      <main>
+        <model-response>
+          <message-content class="model-response-text">
+            <div class="markdown">
+              <p>リクエストされた台本JSONを作成しました：</p>
+              <pre><code>${SAMPLE_SCRIPT_JSON}</code></pre>
+            </div>
+          </message-content>
+        </model-response>
+      </main>
+    `;
+
+    const state = runDomReadWebSessionState('gemini', 0, '');
+    expect(state.ok).toBe(true);
+    expect(state.hasCompleteJson).toBe(true);
+    expect(state.hasScriptKeys).toBe(true);
+    expect(state.responseText.startsWith('{')).toBe(true);
+    expect(state.responseText).not.toContain('リクエストされた台本JSON');
+  });
+
+  it('never deadlocks on Markdown responses without {} braces when sentinel is omitted and hasCompletionUi is false (pstack skill regression)', () => {
+    const markdownNoBraces =
+      '# Technical Dossier: pstack skill\n\n## 1. 解決する本質的課題\n- eu-stack -p 12345 でSIGSTOP時間を最小化する設計思想と使い方。';
+
+    const accepted = evaluateWebSessionPollDecision({
+      provider: 'gemini',
+      initialCount: 0,
+      requireScriptKeys: false,
+      requiredSentinel: '<<<END_TECHNICAL_DOSSIER>>>',
+      stablePolls: 7,
+      elapsedMs: 28_000,
+      pollState: {
+        ok: true,
+        responseText: markdownNoBraces,
+        hasCompleteJson: false,
+        hasScriptKeys: false,
+        isGenerating: false,
+        hasCompletionUi: false,
+        responseCount: 1,
+        hasModelResponse: true,
+        hasChatPath: true,
+      },
+    });
+    expect(accepted.shouldAccept).toBe(true);
+    expect(accepted.effectiveText).toBe(markdownNoBraces);
+
+    // Also escapes stuck false-positive isGenerating=true and unmatched single '{'
+    const unmatchedBraceStuckGen = evaluateWebSessionPollDecision({
+      provider: 'gemini',
+      initialCount: 0,
+      requireScriptKeys: false,
+      stablePolls: 14,
+      elapsedMs: 36_000,
+      pollState: {
+        ok: true,
+        responseText: `${markdownNoBraces}\n実行例: pstack \${TARGET_PID:-1} で全スレッドのバックトレースを安全に採取します。`.repeat(2),
+        hasCompleteJson: false,
+        hasScriptKeys: false,
+        isGenerating: true,
+        hasCompletionUi: false,
+        responseCount: 1,
+        hasModelResponse: true,
+        hasChatPath: true,
+      },
+    });
+    expect(unmatchedBraceStuckGen.shouldAccept).toBe(true);
+  });
+
+  it('fast-completes valid SceneScript JSON even when optional trailing sentinel was omitted and isGenerating is stuck true', () => {
+    const decision = evaluateWebSessionPollDecision({
+      provider: 'gemini',
+      initialCount: 0,
+      requireScriptKeys: true,
+      requiredSentinel: '<<<END_SCENESCRIPT_JSON>>>',
+      stablePolls: 5,
+      elapsedMs: 40_000,
+      pollState: {
+        ok: true,
+        responseText: SAMPLE_SCRIPT_JSON,
+        hasCompleteJson: true,
+        hasScriptKeys: true,
+        isGenerating: true,
+        hasCompletionUi: false,
+        responseCount: 1,
+        hasModelResponse: true,
+        hasChatPath: true,
+      },
+    });
+    expect(decision.shouldAccept).toBe(true);
+  });
+
+  it('detects active Thinking even when Gemini collapses .thought-content inside <model-thoughts>', () => {
+    document.body.innerHTML = `
+      <main>
+        <user-query>pstack skill の設計思想と使い方</user-query>
+        <model-response>
+          <model-thoughts>
+            <div class="thought-content" style="display: none">Google 検索で一次情報を調査中...</div>
+          </model-thoughts>
+        </model-response>
+      </main>
+    `;
+
+    const state = runDomReadWebSessionState('gemini', 0, '');
+    expect(state.ok).toBe(true);
+    expect(state.responseText).toBe('');
+    expect(state.isThinking).toBe(true);
+    expect(state.isGenerating).toBe(true);
+  });
 });
